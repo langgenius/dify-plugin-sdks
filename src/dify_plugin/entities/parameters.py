@@ -20,6 +20,7 @@ class I18nObject(BaseModel):
     zh_hans: str | None = Field(default=None, alias="zh_Hans")
     pt_br: str | None = Field(default=None, alias="pt_BR")
     ja_jp: str | None = Field(default=None, alias="ja_JP")
+    fr_fr: str | None = Field(default=None, alias="fr_FR")
     en_us: str = Field(alias="en_US")
 
     @model_validator(mode="after")
@@ -30,6 +31,8 @@ class I18nObject(BaseModel):
             self.pt_br = self.en_us
         if not self.ja_jp:
             self.ja_jp = self.en_us
+        if not self.fr_fr:
+            self.fr_fr = self.en_us
         return self
 
     def to_dict(self) -> dict:
@@ -38,6 +41,7 @@ class I18nObject(BaseModel):
             "en_US": self.en_us,
             "pt_BR": self.pt_br,
             "ja_JP": self.ja_jp,
+            "fr_FR": self.fr_fr,
         }
 
 
