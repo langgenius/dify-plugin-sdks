@@ -14,6 +14,7 @@ python -m pip install dify-plugin
 ```
 
 The package name is `dify-plugin`; Python imports use `dify_plugin`.
+The [native asyncio SDK](packages/dify-plugin-async/) is being developed as a separate distribution.
 For a new plugin, use the [Dify Plugin CLI](https://docs.dify.ai/en/develop-plugin/getting-started/cli) to generate the project, then follow the guide to configure, run, and package it.
 
 ## Development
@@ -27,12 +28,13 @@ just dev       # Sync dependencies and install Git hooks
 just fmt       # Format code
 just lint      # Format code and apply lint fixes
 just check     # Check the lockfile, formatting, and linting
-just test      # Run SDK tests
+just test      # Run the synchronous and asyncio SDK suites
 just build     # Build source and wheel distributions
 just docs      # Generate schema documentation
 ```
 
 CI tests Python 3.12 and 3.13.
+From the root, `just test -q` runs both suites and accepts paths or pytest node IDs from either project.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for setup details, integration test requirements, and contribution guidelines.
 
 ## Production Plugin Examples

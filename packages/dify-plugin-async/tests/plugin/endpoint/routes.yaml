@@ -1,0 +1,5 @@
+endpoints:
+  - path: /echo/<int:item>
+    method: POST
+    extra: {python: {source: handler.py}}
+  - route.yaml

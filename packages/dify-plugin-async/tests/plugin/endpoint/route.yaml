@@ -1,0 +1,3 @@
+path: /streams/<mode>
+method: GET
+extra: {python: {source: handler.py}}

@@ -1,0 +1,14 @@
+model: priced-chat
+label: {en_US: Priced chat}
+model_type: llm
+fetch_from: predefined-model
+model_properties: {mode: chat}
+parameter_rules:
+  - name: max_tokens
+    use_template: max_tokens
+    max: 8192
+pricing:
+  input: "1.5"
+  output: "2.5"
+  unit: "0.001"
+  currency: CNY

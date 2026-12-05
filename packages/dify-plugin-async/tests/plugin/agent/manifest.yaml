@@ -1,0 +1,15 @@
+version: 0.3.7
+type: plugin
+author: sdk_tests
+name: async_agent
+label: {en_US: Agent strategy}
+description: {en_US: Exercise a strategy that returns text, files and tool information.}
+icon: icon.svg
+created_at: "2026-11-23T00:00:00Z"
+resource: {memory: 268435456}
+plugins:
+  agent_strategies: [agents/provider.yaml]
+meta:
+  version: 0.0.2
+  arch: [amd64, arm64]
+  runner: {language: python, version: "3.12", entrypoint: main}

@@ -1,0 +1,11 @@
+provider: local
+label: {en_US: Local chat}
+supported_model_types: [llm]
+configurate_methods: [predefined-model, customizable-model]
+models:
+  llm:
+    predefined: [chat.yaml, priced-chat.yaml]
+extra:
+  python:
+    provider_source: models.py
+    model_sources: [models.py]

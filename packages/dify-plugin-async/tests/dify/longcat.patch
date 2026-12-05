@@ -1,0 +1,102 @@
+--- a/main.py
++++ b/main.py
+@@ -1,4 +1,4 @@
+-from dify_plugin import Plugin, DifyPluginEnv
++from dify_plugin_async import Plugin, DifyPluginEnv
+ 
+ plugin = Plugin(DifyPluginEnv(MAX_REQUEST_TIMEOUT=120))
+ 
+--- a/provider/longcat.py
++++ b/provider/longcat.py
+@@ -1,13 +1,11 @@
+ import logging
+-from dify_plugin.entities.model import ModelType
+-from dify_plugin.errors.model import CredentialsValidateFailedError
+-from dify_plugin import ModelProvider
++from dify_plugin_async import CredentialsValidateFailedError, ModelProvider
+ 
+ logger = logging.getLogger(__name__)
+ 
+ 
+ class LongCatProvider(ModelProvider):
+-    def validate_provider_credentials(self, credentials: dict) -> None:
++    async def validate_provider_credentials(self, credentials: dict) -> None:
+         """
+         Validate provider credentials
+         if validate failed, raise exception
+@@ -15,8 +13,8 @@
+         :param credentials: provider credentials, credentials form defined in `provider_credential_schema`.
+         """
+         try:
+-            model_instance = self.get_model_instance(ModelType.LLM)
+-            model_instance.validate_credentials(
++            model_instance = self.get_model_instance("llm")
++            await model_instance.validate_credentials(
+                 model="LongCat-2.0", credentials=credentials
+             )
+         except CredentialsValidateFailedError as ex:
+--- a/models/llm/llm.py
++++ b/models/llm/llm.py
+@@ -1,42 +1,44 @@
+-from collections.abc import Generator
+-from typing import Optional, Union
+-from dify_plugin.entities.model.llm import LLMResult, LLMMode
+-from dify_plugin.entities.model.message import PromptMessage, PromptMessageTool
+-from dify_plugin import OAICompatLargeLanguageModel
++from collections.abc import AsyncGenerator
++from contextlib import aclosing
++from dify_plugin_async import OpenAICompatibleLLM, LLMResultChunk
+ from yarl import URL
+ 
+ 
+-class LongCatLargeLanguageModel(OAICompatLargeLanguageModel):
+-    def _invoke(
++class LongCatLargeLanguageModel(OpenAICompatibleLLM):
++    async def invoke(
+         self,
++        *,
+         model: str,
+         credentials: dict,
+-        prompt_messages: list[PromptMessage],
++        prompt_messages: list[dict],
+         model_parameters: dict,
+-        tools: Optional[list[PromptMessageTool]] = None,
+-        stop: Optional[list[str]] = None,
++        tools: list[dict] | None = None,
++        stop: list[str] | None = None,
+         stream: bool = True,
+-        user: Optional[str] = None,
+-    ) -> Union[LLMResult, Generator]:
++        user_id: str = "",
++    ) -> AsyncGenerator[LLMResultChunk, None]:
+         self._add_custom_parameters(credentials)
+         if "enable_thinking" in model_parameters:
+             enable_thinking = model_parameters.pop("enable_thinking")
+             model_parameters["thinking"] = {
+                 "type": "enabled" if enable_thinking else "disabled"
+             }
+-        return super()._invoke(
+-            model, credentials, prompt_messages, model_parameters, tools, stop, stream
+-        )
++        async with aclosing(super().invoke(
++            model=model, credentials=credentials, prompt_messages=prompt_messages,
++            model_parameters=model_parameters, tools=tools, stop=stop, stream=stream, user_id="",
++        )) as chunks:
++            async for chunk in chunks:
++                yield chunk
+ 
+-    def validate_credentials(self, model: str, credentials: dict) -> None:
++    async def validate_credentials(self, model: str, credentials: dict) -> None:
+         self._add_custom_parameters(credentials)
+-        super().validate_credentials(model, credentials)
++        await super().validate_credentials(model, credentials)
+ 
+     @staticmethod
+     def _add_custom_parameters(credentials) -> None:
+         credentials["endpoint_url"] = str(
+             URL(credentials.get("endpoint_url") or "https://api.longcat.chat/openai/v1")
+         )
+-        credentials["mode"] = LLMMode.CHAT.value
++        credentials["mode"] = "chat"
+         credentials["function_calling_type"] = "tool_call"
+         credentials["stream_function_calling"] = "supported"

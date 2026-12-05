@@ -1,0 +1,6 @@
+model: chat
+label: {en_US: Chat}
+model_type: llm
+fetch_from: predefined-model
+model_properties: {mode: chat}
+parameter_rules: []

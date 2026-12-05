@@ -35,6 +35,12 @@ jobs:
         run: |
           uv sync --locked
           just coverage
+          uv venv --python .venv/bin/python "$RUNNER_TEMP/published-sdk"
+          uv export --locked --no-dev --no-emit-project --no-hashes --quiet -o "$RUNNER_TEMP/sdk-constraints.txt"
+          uv pip install --python "$RUNNER_TEMP/published-sdk/bin/python" -c "$RUNNER_TEMP/sdk-constraints.txt" dify-plugin==0.11.1
+          DIFY_TEST_RELEASE_PYTHON="$RUNNER_TEMP/published-sdk/bin/python" just test-async --junitxml="$GITHUB_WORKSPACE/reports/async-junit.xml"
+          just build-async
+          just test-async-forward "$RUNNER_TEMP/published-sdk/bin/python" packages/dify-plugin-async/dist/*.whl
 
       - name: Upload test reports
         if: always()

@@ -1,0 +1,80 @@
+x-app: &app
+  image: docker.io/langgenius/dify-api:1.20.0@sha256:a368d574ebd6c733902f8ce32e92d166b40bcbd261596d0587352d338e479f98
+  volumes: [app_data:/app/api/storage:U]
+  environment: &appenv
+    DB_HOST: db
+    DB_USERNAME: postgres
+    DB_PASSWORD: ${DB_PASSWORD}
+    DB_DATABASE: dify
+    REDIS_HOST: redis
+    REDIS_PASSWORD: ${REDIS_PASSWORD}
+    CELERY_BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+    PLUGIN_DAEMON_URL: http://daemon:5002
+    PLUGIN_DAEMON_KEY: ${PLUGIN_DAEMON_KEY}
+    INNER_API_KEY_FOR_PLUGIN: ${INNER_API_KEY_FOR_PLUGIN}
+    SECRET_KEY: ${SECRET_KEY}
+    OPENDAL_FS_ROOT: /app/api/storage
+    MARKETPLACE_ENABLED: 'false'
+    NEW_USER_DEFAULT_PLUGIN_IDS: ''
+    NO_PROXY: '*'
+    no_proxy: '*'
+services:
+  db:
+    image: docker.io/library/postgres:15-alpine@sha256:36dd0a523ce9ab5d4be69d79c116bbfe3af83ed1f708233d491d2884ca7d8a02
+    ports: ["127.0.0.1:${DB_PORT}:5432"]
+    environment:
+      POSTGRES_DB: dify
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes: [pg_data:/var/lib/postgresql/data]
+  redis:
+    image: docker.io/library/redis:6-alpine@sha256:b2a56a05598dcfe4703818149ede7248ad2f6d1b1112b6ddd462f065b4189dab
+    ports: ["127.0.0.1:${REDIS_PORT}:6379"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    command: [sh, -c, 'exec redis-server --requirepass "$$REDIS_PASSWORD"']
+    volumes: [redis_data:/data]
+  daemon:
+    image: docker.io/langgenius/dify-plugin-daemon:0.6.15-local@sha256:fac7633fc087d1fc11fd2c788605e9104bea04f817f8200357801c37e81e18cf
+    ports: ["127.0.0.1:${DAEMON_PORT}:5002"]
+    volumes: [plugin_data:/app/storage:U]
+    environment:
+      DB_HOST: db
+      DB_USERNAME: postgres
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_PORT: "5432"
+      REDIS_PORT: "6379"
+      DB_DATABASE: dify_plugin
+      REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      SERVER_KEY: ${PLUGIN_DAEMON_KEY}
+      DIFY_INNER_API_KEY: ${INNER_API_KEY_FOR_PLUGIN}
+      DIFY_INNER_API_URL: http://api:5001
+      FORCE_VERIFYING_SIGNATURE: 'false'
+      PLUGIN_REMOTE_INSTALLING_HOST: 0.0.0.0
+      PLUGIN_REMOTE_INSTALLING_PORT: "5003"
+      PLUGIN_INSTALLED_PATH: plugin
+      PLUGIN_PACKAGE_CACHE_PATH: plugin_packages
+      PLUGIN_MEDIA_CACHE_PATH: assets
+      PLUGIN_STORAGE_TYPE: local
+      PLUGIN_STORAGE_LOCAL_ROOT: /app/storage
+      PLUGIN_WORKING_PATH: /app/storage/cwd
+      NO_PROXY: '*'
+      no_proxy: '*'
+  api:
+    <<: *app
+    ports: ["127.0.0.1:${API_PORT}:5001"]
+    environment:
+      <<: *appenv
+      MODE: api
+      MIGRATION_ENABLED: 'true'
+  worker:
+    <<: *app
+    environment:
+      <<: *appenv
+      MODE: worker
+      CELERY_WORKER_AMOUNT: '1'
+volumes:
+  pg_data: {}
+  redis_data: {}
+  plugin_data: {}
+  app_data: {}

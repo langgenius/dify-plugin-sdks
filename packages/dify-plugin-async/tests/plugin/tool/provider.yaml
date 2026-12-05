@@ -1,0 +1,11 @@
+identity:
+  author: sdk_tests
+  name: store
+  label: {en_US: Storage}
+  description: {en_US: Storage test provider}
+  icon: icon.svg
+credentials_for_provider: {}
+tools: [lookup.yaml]
+extra:
+  python:
+    source: actions.py
