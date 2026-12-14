@@ -1,3 +1,4 @@
+from .invocation import BackwardsInvocationError, SessionNotFoundError
 from .trigger import (
     SubscriptionError,
     TriggerDispatchError,
@@ -6,6 +7,8 @@ from .trigger import (
 )
 
 __all__ = [
+    "BackwardsInvocationError",
+    "SessionNotFoundError",
     "SubscriptionError",
     "TriggerDispatchError",
     "TriggerError",

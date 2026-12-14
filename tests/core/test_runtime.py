@@ -13,6 +13,7 @@ from dify_plugin.config.config import InstallMethod
 from dify_plugin.core.entities.invocation import InvokeType
 from dify_plugin.core.entities.plugin.io import PluginInStream, PluginInStreamEvent
 from dify_plugin.core.runtime import BackwardsInvocation, Session
+from dify_plugin.errors import BackwardsInvocationError, SessionNotFoundError
 from tests.http_server import Response, TestHTTPServer
 from tests.servers.helpers import MemoryRequestReader, RecordingResponseWriter
 
@@ -468,10 +469,12 @@ def test_http_stream_is_closed_on_every_exit(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("status", [200, 400])
 def test_http_backwards_invocation_uses_daemon_wire_protocol(
     session: Session,
     invocation: BackwardsInvocation[Result],
     http_server: Callable[[list[Response]], TestHTTPServer],
+    status: int,
 ) -> None:
     session.install_method = InstallMethod.Serverless
     body = (
@@ -483,6 +486,7 @@ def test_http_backwards_invocation_uses_daemon_wire_protocol(
     boundary = body.index("你".encode()) + 1
     server = http_server([
         Response(
+            status=status,
             headers={"Content-Type": "text/event-stream"},
             chunks=(body[:boundary], body[boundary:-1], body[-1:]),
         )
@@ -515,40 +519,119 @@ def test_http_backwards_invocation_uses_daemon_wire_protocol(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("status", "body", "error"),
+    "invoke",
     [
-        (
-            400,
-            (
-                b'{"backwards_request_id":"request-a","event":"error",'
-                b'"message":"failed to get session info from cache",'
-                b'"data":{"error_type":"SessionNotFound"}}'
-            ),
-            KeyError,
+        pytest.param(lambda s: s.storage.exist("key"), id="exist"),
+        pytest.param(lambda s: s.storage.get("key"), id="get"),
+        pytest.param(lambda s: s.storage.set("key", b"value"), id="set"),
+        pytest.param(lambda s: s.storage.delete("key"), id="delete"),
+        pytest.param(lambda s: s.app.fetch_app("app"), id="fetch"),
+        pytest.param(
+            lambda s: next(s.app.chat.invoke("app", "hello", {}, "streaming")),
+            id="chat-stream",
         ),
-        (401, b"", None),
-        (429, b"", None),
-        (500, b"failed to parse request", ValidationError),
+        pytest.param(lambda s: s.app.completion.invoke("app", {}), id="completion"),
+        pytest.param(lambda s: s.app.workflow.invoke("app", {}), id="workflow"),
     ],
 )
-def test_http_status_preserves_response_parsing(
+def test_http_bare_session_not_found_propagates_to_callers(
+    session: Session,
+    http_server: Callable[[list[Response]], TestHTTPServer],
+    invoke: Callable[[Session], object],
+) -> None:
+    session.install_method = InstallMethod.Serverless
+    body = (
+        b'{"backwards_request_id":"request-a","event":"error",'
+        b'"message":"failed to get session info from cache",'
+        b'"data":{"error_type":"SessionNotFound","session_id":"session-a"}}'
+    )
+    session.dify_plugin_daemon_url = http_server([Response(status=400, body=body)]).url
+    with pytest.raises(
+        SessionNotFoundError, match="failed to get session info"
+    ) as caught:
+        invoke(session)
+    assert caught.value.status_code == 400
+    assert caught.value.error_type == "SessionNotFound"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("status", [200, 400])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_http_error_events_preserve_daemon_details(
+    session: Session,
+    http_server: Callable[[list[Response]], TestHTTPServer],
+    status: int,
+    wrapped: bool,
+) -> None:
+    session.install_method = InstallMethod.Serverless
+    error = _response(
+        session, {"error_type": "PermissionDenied"}, event="error", message="denied"
+    )
+    body = _wire(error) if wrapped else json.dumps(error.data).encode()
+    session.dify_plugin_daemon_url = http_server([
+        Response(status=status, body=body)
+    ]).url
+    with pytest.raises(BackwardsInvocationError, match="denied") as caught:
+        session.storage.exist("key")
+    assert type(caught.value) is BackwardsInvocationError
+    assert caught.value.error_type == "PermissionDenied"
+    assert caught.value.status_code == status
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("status", "body", "summary"),
+    [
+        (400, b"bad request", "bad request"),
+        (401, b"", "empty body"),
+        (429, b"\n\n", "empty body"),
+        (500, b'{"message":"internal error"}', "internal error"),
+        (502, b"<html>Bad Gateway</html>" + b"x" * 1000, "Bad Gateway"),
+        (504, b"\nGateway Timeout", "Gateway Timeout"),
+    ],
+)
+def test_http_failure_without_daemon_event_reports_status_and_summary(
     session: Session,
     invocation: BackwardsInvocation[Result],
     http_server: Callable[[list[Response]], TestHTTPServer],
     status: int,
     body: bytes,
-    error: type[Exception] | None,
+    summary: str,
 ) -> None:
     session.install_method = InstallMethod.Serverless
     session.dify_plugin_daemon_url = http_server([
         Response(status=status, body=body)
     ]).url
     stream = invocation._backwards_invoke(InvokeType.Storage, Result, {})
-    if error is None:
-        assert list(stream) == []
-    else:
-        with pytest.raises(error):
-            list(stream)
+    with pytest.raises(BackwardsInvocationError, match=f"HTTP {status}") as caught:
+        list(stream)
+    assert caught.value.status_code == status
+    assert summary in str(caught.value)
+    assert len(str(caught.value)) < 350
+
+
+def test_http_storage_missing_key_is_still_false(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, stream = _http_client(
+        session, monkeypatch, _wire(_response(session, {"data": False}))
+    )
+    assert session.storage.exist("missing") is False
+    assert stream.closed
+    assert client.is_closed
+
+
+def test_http_bare_error_without_metadata_closes_the_stream(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, stream = _http_client(
+        session, monkeypatch, b'{"event":"error","message":"not available"}'
+    )
+    with pytest.raises(BackwardsInvocationError, match="not available") as caught:
+        session.storage.exist("key")
+    assert caught.value.error_type is None
+    assert stream.closed
+    assert client.is_closed
 
 
 @pytest.mark.integration

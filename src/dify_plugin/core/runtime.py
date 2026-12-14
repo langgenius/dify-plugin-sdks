@@ -2,10 +2,10 @@ import uuid
 from collections.abc import Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
-from typing import Any
+from typing import Annotated, Literal
 
 import httpx
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from yarl import URL
 
 from dify_plugin.config.config import InstallMethod
@@ -18,6 +18,7 @@ from dify_plugin.core.entities.plugin.io import (
 from dify_plugin.core.server.__base.request_reader import RequestReader
 from dify_plugin.core.server.__base.response_writer import ResponseWriter
 from dify_plugin.core.server.tcp.request_reader import TCPReaderWriter
+from dify_plugin.errors import BackwardsInvocationError, SessionNotFoundError
 
 FULL_DUPLEX_INSTALL_METHODS = frozenset({InstallMethod.Local, InstallMethod.Remote})
 
@@ -234,6 +235,70 @@ class BackwardsInvocationResponseEvent(BaseModel):
     data: dict | None
 
 
+class _HTTPBackwardsResponse(BaseModel):
+    session_id: str
+    event: Literal["backwards_response"]
+    data: BackwardsInvocationResponseEvent
+
+
+class _HTTPBackwardsError(BaseModel):
+    # The daemon can fail before it has a session to wrap the event in.
+    event: Literal["error"]
+    message: str | None = None
+    data: object = None
+
+
+_http_frame = TypeAdapter(
+    Annotated[
+        _HTTPBackwardsResponse | _HTTPBackwardsError, Field(discriminator="event")
+    ]
+)
+
+
+def _invocation_error(
+    message: str | None, data: object, status_code: int | None
+) -> BackwardsInvocationError:
+    error_type = data.get("error_type") if isinstance(data, dict) else None
+    if not isinstance(error_type, str):
+        error_type = None
+    error = (
+        SessionNotFoundError
+        if error_type == "SessionNotFound"
+        else BackwardsInvocationError
+    )
+    return error(
+        message or error_type or "Backwards invocation failed",
+        status_code=status_code,
+        error_type=error_type,
+    )
+
+
+def _http_response_events(
+    response: httpx.Response,
+) -> Generator[BackwardsInvocationResponseEvent]:
+    status_code = response.status_code
+    received_frame = False
+    for line in response.iter_lines():
+        if not line.strip():
+            continue
+        try:
+            frame = _http_frame.validate_json(line)
+        except ValidationError as exc:
+            if response.is_success:
+                raise
+            msg = f"Backwards invocation failed (HTTP {status_code}): {line[:256]}"
+            raise BackwardsInvocationError(msg, status_code=status_code) from exc
+
+        if isinstance(frame, _HTTPBackwardsError):
+            raise _invocation_error(frame.message, frame.data, status_code)
+        received_frame = True
+        yield frame.data
+
+    if not response.is_success and not received_frame:
+        msg = f"Backwards invocation failed (HTTP {status_code}): empty body"
+        raise BackwardsInvocationError(msg, status_code=status_code)
+
+
 class BackwardsInvocation[T: BaseModel | dict | str]:
     def __init__(
         self,
@@ -281,8 +346,12 @@ class BackwardsInvocation[T: BaseModel | dict | str]:
 
     def _line_converter_wrapper(
         self,
-        generator: Generator[PluginInStreamBase | None, None, None],
+        generator: Generator[
+            PluginInStreamBase | BackwardsInvocationResponseEvent | None
+        ],
         data_type: type[T],
+        *,
+        status_code: int | None = None,
     ) -> Generator[T, None, None]:
         """
         convert string into type T
@@ -308,12 +377,16 @@ class BackwardsInvocation[T: BaseModel | dict | str]:
                     raise Exception(msg)
                 continue
 
-            event = BackwardsInvocationResponseEvent(**chunk.data)
+            event = (
+                chunk
+                if isinstance(chunk, BackwardsInvocationResponseEvent)
+                else BackwardsInvocationResponseEvent(**chunk.data)
+            )
             if event.event == BackwardsInvocationResponseEvent.Event.End:
                 break
 
             if event.event == BackwardsInvocationResponseEvent.Event.Error:
-                raise Exception(event.message)
+                raise _invocation_error(event.message, event.data, status_code)
 
             if event.data is None:
                 break
@@ -374,20 +447,11 @@ class BackwardsInvocation[T: BaseModel | dict | str]:
                 ),
             ) as response,
         ):
-
-            def generator() -> Generator[PluginInStreamBase, None, None]:
-                for line in response.iter_lines():
-                    if not line:
-                        continue
-
-                    data = TypeAdapter(dict[str, Any]).validate_json(line)
-                    yield PluginInStreamBase(
-                        session_id=data["session_id"],
-                        event=PluginInStreamEvent.value_of(data["event"]),
-                        data=data["data"],
-                    )
-
-            yield from self._line_converter_wrapper(generator(), data_type)
+            yield from self._line_converter_wrapper(
+                _http_response_events(response),
+                data_type,
+                status_code=response.status_code,
+            )
 
     def _full_duplex_backwards_invoke(
         self,

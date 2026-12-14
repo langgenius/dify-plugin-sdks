@@ -51,6 +51,7 @@ def test_remote_initialization_sends_all_declarations_before_assets(
     assert messages[1]["data"][0]["tools"][0]["has_runtime_parameters"] is True
     assert messages[2]["data"][0]["provider"] == "contract_models"
     assert messages[3]["data"][0]["endpoints"][0]["path"] == "/echo/<item>"
+    assert "on_client_disconnect" not in messages[3]["data"][0]["endpoints"][0]
     assert messages[4]["data"][0]["identity"]["name"] == "contract_agents"
     assert {provider["identity"]["name"] for provider in messages[5]["data"]} == {
         "website",
@@ -61,6 +62,19 @@ def test_remote_initialization_sends_all_declarations_before_assets(
     assert all(message["type"] == "asset_chunk" for message in messages[7:-1])
     assert messages[-1] == {"type": "end", "data": {}}
     assert all(frame.endswith("\n\n") for frame in stream.output)
+
+
+def test_remote_registration_forwards_endpoint_disconnect_policy(
+    contract_plugin: Plugin,
+) -> None:
+    endpoint = contract_plugin.registration.endpoints_configuration[0].endpoints[0]
+    endpoint.on_client_disconnect = "cancel"
+    stream = CapturingWriter()
+    contract_plugin._initialize_tcp_stream(stream)
+    declaration = next(
+        item for item in stream.messages() if item["type"] == "endpoint_declaration"
+    )
+    assert declaration["data"][0]["endpoints"][0]["on_client_disconnect"] == "cancel"
 
 
 @pytest.mark.parametrize("size", [0, 8191, 8192, 8193, 16384])
@@ -160,9 +174,9 @@ def test_serverless_constructor_passes_worker_configuration(
     options = {}
     launches = []
 
-    class ServerlessStream(MemoryReader):
+    class ServerlessStream(plugin_module.ServerlessRequestReader):
         def __init__(self, **kwargs: object) -> None:
-            super().__init__()
+            super().__init__(**kwargs)
             options.update(kwargs)
 
         def launch(self) -> None:
@@ -178,6 +192,7 @@ def test_serverless_constructor_passes_worker_configuration(
             SERVERLESS_THREADS=3,
             SERVERLESS_WORKER_CONNECTIONS=20,
             MAX_REQUEST_TIMEOUT=30,
+            MAX_REQUEST_TOTAL_TIMEOUT=120,
         )
     )
     try:
@@ -190,7 +205,11 @@ def test_serverless_constructor_passes_worker_configuration(
             "threads": 3,
             "worker_connections": 20,
             "max_single_connection_lifetime": 30,
+            "max_total_connection_lifetime": 120,
         }
+        assert isinstance(plugin.request_reader, ServerlessStream)
+        assert plugin.request_reader.max_single_connection_lifetime == 30
+        assert plugin.request_reader.max_total_connection_lifetime == 120
         assert plugin.default_response_writer is None
     finally:
         plugin.close()

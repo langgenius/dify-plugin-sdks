@@ -5,7 +5,7 @@ from collections.abc import Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPConnection
-from queue import Queue
+from queue import Empty, Queue
 from threading import Thread, current_thread
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -463,6 +463,7 @@ def test_consumer_close_before_first_chunk_stops_writes(
 def test_idle_timeout_resets_after_each_response(
     reader: ServerlessRequestReader,
 ) -> None:
+    assert reader.max_total_connection_lifetime is None
     reader.max_single_connection_lifetime = 0.2
     response = handle_request(reader)
     plugin_in = reader.request_queue.get_nowait()
@@ -484,6 +485,7 @@ def test_idle_timeout_resets_after_each_response(
 
 def test_idle_timeout_preserves_partial_result_and_ends_silently(
     reader: ServerlessRequestReader,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     reader.max_single_connection_lifetime = 0.02
     response = handle_request(reader)
@@ -498,6 +500,83 @@ def test_idle_timeout_preserves_partial_result_and_ends_silently(
     assert messages[0]["data"] == {"text": "partial"}
     assert plugin_in.writer.closed
     assert plugin_in.writer.q.empty()
+    assert "idle_timeout" in caplog.text
+
+
+def test_total_timeout_cancels_producer_with_heartbeats_still_queued(
+    reader: ServerlessRequestReader,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = 10.0
+    monkeypatch.setattr(
+        serverless_module, "time", SimpleNamespace(monotonic=lambda: now)
+    )
+    reader.max_total_connection_lifetime = 2
+    response = handle_request(reader)
+    writer = reader.request_queue.get_nowait().writer
+    finalized = Event()
+
+    def produce() -> None:
+        try:
+            while True:
+                writer.write("heartbeat")
+                writer.write("heartbeat")
+                gevent.sleep(0)
+        finally:
+            finalized.set()
+
+    worker = gevent.spawn(writer.execute, produce)
+    try:
+        stream = iter(response.response)
+        for _ in range(8):
+            assert next(stream) == "heartbeat"
+            now += 0.25
+            gevent.sleep(0)
+        assert not writer.q.empty()
+        assert next(stream, None) is None
+        assert writer.closed
+        assert writer.q.empty()
+        assert "total_timeout" in caplog.text
+        assert "idle_timeout" not in caplog.text
+        assert finalized.wait(timeout=1)
+        worker.get(timeout=1)
+    finally:
+        response.close()
+        worker.kill()
+
+
+@pytest.mark.parametrize("late_chunk", [False, True])
+def test_total_timeout_bounds_queue_wait_and_drops_late_chunks(
+    reader: ServerlessRequestReader,
+    monkeypatch: pytest.MonkeyPatch,
+    late_chunk: bool,
+) -> None:
+    now = 10.0
+    monkeypatch.setattr(
+        serverless_module, "time", SimpleNamespace(monotonic=lambda: now)
+    )
+    reader.max_single_connection_lifetime = 5
+    reader.max_total_connection_lifetime = 1
+
+    def get(*, timeout: float) -> str:
+        nonlocal now
+        assert timeout == pytest.approx(0.25)
+        now += timeout
+        if late_chunk:
+            return "too late"
+        raise Empty
+
+    with patch.object(serverless_module, "Queue") as queue:
+        queue.return_value.get.side_effect = ["first"]
+        queue.return_value.get_nowait.side_effect = Empty
+        response = handle_request(reader)
+        stream = iter(response.response)
+        assert next(stream) == "first"
+        now += 0.75
+        queue.return_value.get.side_effect = get
+        assert list(stream) == []
+        assert reader.request_queue.get_nowait().writer.closed
 
 
 def test_wsgi_response_close_stops_producer_buffering(
