@@ -20,6 +20,8 @@ def test_launch_defaults_to_local_install_without_dotenv() -> None:
     assert InstallMethod.Local == env.INSTALL_METHOD
     assert env.REMOTE_INSTALL_URL is None
     assert env.REMOTE_INSTALL_KEY is None
+    assert env.MAX_REQUEST_TIMEOUT == 300
+    assert env.MAX_REQUEST_TOTAL_TIMEOUT is None
     assert env.MAX_REQUEST_TIMEOUT > env.MAX_INVOCATION_TIMEOUT > 0
 
 
@@ -32,6 +34,7 @@ def test_process_environment_selects_install_method_and_parses_limits(
     monkeypatch.setenv("REMOTE_INSTALL_PORT", "9001")
     monkeypatch.setenv("SERVERLESS_PORT", "9002")
     monkeypatch.setenv("MAX_REQUEST_TIMEOUT", "7200")
+    monkeypatch.setenv("MAX_REQUEST_TOTAL_TIMEOUT", "14400")
     monkeypatch.setenv("MAX_INVOCATION_TIMEOUT", "3700")
     monkeypatch.setenv("MAX_WORKER", "3")
     monkeypatch.setenv("HEARTBEAT_INTERVAL", "0.25")
@@ -43,6 +46,7 @@ def test_process_environment_selects_install_method_and_parses_limits(
     assert env.REMOTE_INSTALL_PORT == 9001
     assert env.SERVERLESS_PORT == 9002
     assert env.MAX_REQUEST_TIMEOUT == 7200
+    assert env.MAX_REQUEST_TOTAL_TIMEOUT == 14400
     assert env.MAX_INVOCATION_TIMEOUT == 3700
     assert env.MAX_WORKER == 3
     assert pytest.approx(0.25) == env.HEARTBEAT_INTERVAL
@@ -74,7 +78,12 @@ def test_constructor_overrides_environment_which_overrides_dotenv(
 
 @pytest.mark.parametrize(
     ("name", "value"),
-    [("INSTALL_METHOD", "unknown"), ("MAX_INVOCATION_TIMEOUT", "not-a-number")],
+    [
+        ("INSTALL_METHOD", "unknown"),
+        ("MAX_INVOCATION_TIMEOUT", "not-a-number"),
+        ("MAX_REQUEST_TOTAL_TIMEOUT", "0"),
+        ("MAX_REQUEST_TOTAL_TIMEOUT", "-1"),
+    ],
 )
 def test_invalid_environment_fails_before_startup(
     monkeypatch: pytest.MonkeyPatch, name: str, value: str

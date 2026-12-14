@@ -249,11 +249,20 @@ def test_agent_manifest_keeps_legacy_numeric_boolean_defaults(
     assert serialized == expected
 
 
+@pytest.mark.parametrize("policy", [None, "continue", "cancel"])
 def test_endpoint_manifest_can_mix_paths_mappings_and_parsed_declarations(
     contract_source: Path,
+    policy: str | None,
 ) -> None:
     data = yaml.safe_load((contract_source / "endpoints/provider.yaml").read_text())
+    if policy is not None:
+        data["endpoints"][0]["on_client_disconnect"] = policy
     parsed = EndpointProviderConfiguration.model_validate(data).endpoints[0]
+    assert parsed.on_client_disconnect == policy
+    assert parsed.model_dump(exclude_none=True) == {
+        "hidden": False,
+        **data["endpoints"][0],
+    }
     (contract_source / "endpoint.yaml").write_text(yaml.safe_dump(data["endpoints"][0]))
     data["endpoints"] = ["endpoint.yaml", data["endpoints"][0], parsed]
 
@@ -264,3 +273,10 @@ def test_endpoint_manifest_can_mix_paths_mappings_and_parsed_declarations(
         EndpointProviderConfiguration.model_validate_json(result.model_dump_json())
         == result
     )
+
+
+def test_endpoint_rejects_unknown_disconnect_policy(contract_source: Path) -> None:
+    data = yaml.safe_load((contract_source / "endpoints/provider.yaml").read_text())
+    data["endpoints"][0]["on_client_disconnect"] = "retry"
+    with pytest.raises(ValidationError, match="on_client_disconnect"):
+        EndpointProviderConfiguration.model_validate(data)
