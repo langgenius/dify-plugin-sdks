@@ -37,62 +37,49 @@
          except CredentialsValidateFailedError as ex:
 --- a/models/llm/llm.py
 +++ b/models/llm/llm.py
-@@ -1,42 +1,44 @@
+@@ -1,42 +1,21 @@
 -from collections.abc import Generator
 -from typing import Optional, Union
 -from dify_plugin.entities.model.llm import LLMResult, LLMMode
 -from dify_plugin.entities.model.message import PromptMessage, PromptMessageTool
 -from dify_plugin import OAICompatLargeLanguageModel
-+from collections.abc import AsyncGenerator
-+from contextlib import aclosing
-+from dify_plugin_async import OpenAICompatibleLLM, LLMResultChunk
++from dify_plugin_async import LLMRequest, OpenAICompatibleLLM
  from yarl import URL
  
  
 -class LongCatLargeLanguageModel(OAICompatLargeLanguageModel):
 -    def _invoke(
-+class LongCatLargeLanguageModel(OpenAICompatibleLLM):
-+    async def invoke(
-         self,
-+        *,
-         model: str,
-         credentials: dict,
+-        self,
+-        model: str,
+-        credentials: dict,
 -        prompt_messages: list[PromptMessage],
-+        prompt_messages: list[dict],
-         model_parameters: dict,
+-        model_parameters: dict,
 -        tools: Optional[list[PromptMessageTool]] = None,
 -        stop: Optional[list[str]] = None,
-+        tools: list[dict] | None = None,
-+        stop: list[str] | None = None,
-         stream: bool = True,
+-        stream: bool = True,
 -        user: Optional[str] = None,
 -    ) -> Union[LLMResult, Generator]:
-+        user_id: str = "",
-+    ) -> AsyncGenerator[LLMResultChunk, None]:
-         self._add_custom_parameters(credentials)
-         if "enable_thinking" in model_parameters:
-             enable_thinking = model_parameters.pop("enable_thinking")
-             model_parameters["thinking"] = {
-                 "type": "enabled" if enable_thinking else "disabled"
-             }
+-        self._add_custom_parameters(credentials)
+-        if "enable_thinking" in model_parameters:
+-            enable_thinking = model_parameters.pop("enable_thinking")
+-            model_parameters["thinking"] = {
+-                "type": "enabled" if enable_thinking else "disabled"
+-            }
 -        return super()._invoke(
 -            model, credentials, prompt_messages, model_parameters, tools, stop, stream
 -        )
-+        async with aclosing(super().invoke(
-+            model=model, credentials=credentials, prompt_messages=prompt_messages,
-+            model_parameters=model_parameters, tools=tools, stop=stop, stream=stream, user_id="",
-+        )) as chunks:
-+            async for chunk in chunks:
-+                yield chunk
- 
+-
 -    def validate_credentials(self, model: str, credentials: dict) -> None:
-+    async def validate_credentials(self, model: str, credentials: dict) -> None:
-         self._add_custom_parameters(credentials)
+-        self._add_custom_parameters(credentials)
 -        super().validate_credentials(model, credentials)
-+        await super().validate_credentials(model, credentials)
- 
-     @staticmethod
-     def _add_custom_parameters(credentials) -> None:
+-
+-    @staticmethod
+-    def _add_custom_parameters(credentials) -> None:
++class LongCatLargeLanguageModel(OpenAICompatibleLLM):
++    def prepare_request(self, request: LLMRequest) -> None:
++        if request.purpose == "count":
++            return
++        credentials = request.credentials
          credentials["endpoint_url"] = str(
              URL(credentials.get("endpoint_url") or "https://api.longcat.chat/openai/v1")
          )
@@ -100,3 +87,9 @@
 +        credentials["mode"] = "chat"
          credentials["function_calling_type"] = "tool_call"
          credentials["stream_function_calling"] = "supported"
++        request.user_id = None
++        model_parameters = request.model_parameters
++        if (enable_thinking := model_parameters.pop("enable_thinking", None)) is not None:
++            model_parameters["thinking"] = {
++                "type": "enabled" if enable_thinking else "disabled"
++            }

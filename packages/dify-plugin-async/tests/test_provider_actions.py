@@ -7,6 +7,15 @@ from pathlib import Path
 
 import pytest
 import yaml
+from werkzeug import Request
+
+from dify_plugin_async.oauth import (
+    DatasourceOAuthCredentials,
+    OAuthCredentials,
+    OAuthProvider,
+    ToolOAuthCredentials,
+    TriggerOAuthProvider,
+)
 
 from .acceptance.forward_actions import prepare
 from .acceptance.forward_stdio import invoke, plugin_process
@@ -92,8 +101,13 @@ async def test_oauth_provider_priority_callback_and_recovery(
     provider: asyncio.subprocess.Process,
 ) -> None:
     callback = (
-        b"GET /callback?code=a%2Bb&code=c&expiry=0 HTTP/1.1\r\nHost: local\r\n\r\n"
-    ).hex()
+        (
+            "GET /callback?code=a%2Bb&code=c&expiry=0 HTTP/1.1\r\nHost: local\r\n"
+            "X-Title: café中文\r\n\r\n"
+        )
+        .encode()
+        .hex()
+    )
     options = {
         "redirect_uri": "https://host/return",
         "system_credentials": {"client_id": "example"},
@@ -105,12 +119,21 @@ async def test_oauth_provider_priority_callback_and_recovery(
         "type": "stream",
         "data": {"authorization_url": "https://host/return?client=example"},
     }
+    result = await _call(
+        provider, "oauth", "get_authorization_url", "events", **options
+    )
+    assert result == {
+        "type": "stream",
+        "data": {"authorization_url": "https://host/return?trigger=example"},
+    }
 
     account = {"access_token": "token-a+b", "refresh_token": "refresh"}
     tool = {
         "redirect": "https://host/return",
         "client": "example",
         "codes": ["a+b", "c"],
+        "title": "café中文",
+        "contact": {"email": "user@example.org"},
     }
     for name, metadata, credentials, expiry in [
         (
@@ -264,3 +287,73 @@ async def test_dynamic_parameter_event_priority_and_tool_runtime(
             result["data"]["error_type"],
             result["data"]["message"],
         ) == ("error", "ValueError", error)
+
+
+async def test_oauth_credentials_preserve_metadata_and_normalize_none_expiry() -> None:
+    callback = Request.from_values("/callback")
+
+    class CustomOAuth(OAuthProvider):
+        def __init__(self, reply: OAuthCredentials | ToolOAuthCredentials) -> None:
+            self.reply = reply
+
+        async def _oauth_get_credentials(
+            self, redirect_uri: str, system_credentials: object, request: Request
+        ) -> OAuthCredentials | ToolOAuthCredentials:
+            del redirect_uri, system_credentials, request
+            return self.reply
+
+        async def _oauth_refresh_credentials(
+            self,
+            redirect_uri: str,
+            system_credentials: object,
+            credentials: object,
+        ) -> OAuthCredentials | ToolOAuthCredentials:
+            del redirect_uri, system_credentials, credentials
+            return self.reply
+
+    direct = OAuthCredentials(
+        metadata={"org": "acme"}, credentials={"token": "a"}, expires_at=0
+    )
+    assert (
+        await CustomOAuth(direct).oauth_get_credentials("https://cb", {}, callback)
+        == direct
+    )
+
+    non_expiring = ToolOAuthCredentials(credentials={"token": "b"}, expires_at=None)
+    got = await CustomOAuth(non_expiring).oauth_get_credentials(
+        "https://cb", {}, callback
+    )
+    refreshed = await CustomOAuth(non_expiring).oauth_refresh_credentials(
+        "https://cb", {}, {}
+    )
+    assert got == OAuthCredentials(
+        metadata={}, credentials={"token": "b"}, expires_at=-1
+    )
+    assert refreshed == got
+
+    datasource = DatasourceOAuthCredentials(
+        name="Alice",
+        avatar_url="https://example.invalid/a.png",
+        credentials={"token": "c"},
+        expires_at=None,
+    )
+    assert await CustomOAuth(datasource).oauth_get_credentials(
+        "https://cb", {}, callback
+    ) == OAuthCredentials(
+        metadata={"avatar_url": "https://example.invalid/a.png", "name": "Alice"},
+        credentials={"token": "c"},
+        expires_at=-1,
+    )
+
+    class CustomTriggerOAuth(TriggerOAuthProvider):
+        async def _oauth_get_credentials(
+            self, redirect_uri: str, system_credentials: object, request: Request
+        ) -> OAuthCredentials:
+            del redirect_uri, system_credentials, request
+            return direct
+
+    assert await CustomTriggerOAuth().oauth_get_credentials(
+        "https://cb", {}, callback
+    ) == OAuthCredentials(
+        metadata={"org": "acme"}, credentials={"token": "a"}, expires_at=-1
+    )

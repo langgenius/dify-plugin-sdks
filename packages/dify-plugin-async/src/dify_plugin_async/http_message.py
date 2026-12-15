@@ -1,5 +1,6 @@
 import asyncio
 import binascii
+import sys
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -10,21 +11,50 @@ from collections.abc import (
     Iterator,
 )
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, closing
+from contextlib import (
+    AsyncExitStack,
+    ExitStack,
+    aclosing,
+    asynccontextmanager,
+    closing,
+    nullcontext,
+    suppress,
+)
 from contextvars import copy_context
+from http import HTTPStatus
+from inspect import isawaitable
 from io import BytesIO
-from types import GeneratorType
+from typing import Protocol, cast
 from urllib.parse import quote_from_bytes, unquote_to_bytes, urlsplit
 
 import h11
-from anyio import CapacityLimiter
-from anyio.lowlevel import RunVar
+from anyio import CancelScope, Semaphore
+from anyio.lowlevel import RunVar, checkpoint_if_cancelled
 from werkzeug import Request, Response
 
-from .workers import close_in_worker, wait_for_close
+from .errors import frame_limit_error
+from .http import read_limited
+from .session import get_current_session
+from .workers import (
+    checkpoint,
+    close_in_worker,
+    loop_semaphore,
+    wait_for_close,
+)
 
-_sync_bodies = RunVar[CapacityLimiter]("dify_http_sync_bodies")
+_sync_bodies = RunVar[Semaphore]("dify_http_sync_bodies")
 _WORKER_CALLBACKS = "_dify_plugin_async_worker_close_callbacks"
+_ASCII_SPACE = 0x20
+_ASCII_DEL = 0x7F
+BODYLESS_STATUSES = frozenset({
+    HTTPStatus.NO_CONTENT,
+    HTTPStatus.RESET_CONTENT,
+    HTTPStatus.NOT_MODIFIED,
+})
+
+
+class _RawHTTPRequest(Protocol):
+    raw_http_request: str
 
 
 def call_on_close_in_worker[F: Callable[[], object]](
@@ -51,16 +81,55 @@ class _BufferedRequest(Request):
             self.input_stream.close()
 
 
-def decode_request(raw_http_request: str) -> Request:
-    """Decode the buffered request supplied by the daemon. The caller closes it."""
-    raw = binascii.unhexlify(raw_http_request)
+def _parse_host(host: str) -> tuple[str, int]:
+    if (
+        not host
+        or not host.isascii()
+        or host.endswith(":")
+        or any(
+            ord(ch) <= _ASCII_SPACE or ord(ch) == _ASCII_DEL or ch in "@\\"
+            for ch in host
+        )
+    ):
+        msg = "Invalid HTTP Host header"
+        raise ValueError(msg)
+    try:
+        authority = urlsplit("//" + host)
+        port = authority.port
+    except ValueError as exc:
+        msg = "Invalid HTTP Host header"
+        raise ValueError(msg) from exc
+    if not authority.hostname or authority.netloc != host:
+        msg = "Invalid HTTP Host header"
+        raise ValueError(msg)
+    return authority.hostname, 80 if port is None else port
+
+
+def _header_value(raw: bytes) -> str:
+    # Dify and the released SDK use UTF-8. The daemon can forward arbitrary HTTP bytes.
+    try:
+        return raw.decode()
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
+def _decode_bytes(raw: bytes) -> Request:
     if not raw:
         msg = "Empty HTTP request"
         raise ValueError(msg)
-    head, separator, body = raw.partition(b"\r\n\r\n")
+    # Only the request line determines framing. The body can use either line ending.
+    first_lf = raw.find(b"\n")
+    eol = b"\r\n" if raw.endswith(b"\r", 0, first_lf) else b"\n"
+    head, separator, body = raw.partition(eol * 2)
+    del raw
     if not separator:
-        head, _, body = raw.partition(b"\n\n")
-    line, *headers = head.split(b"\r\n" if b"\r\n" in head else b"\n")
+        msg = "Invalid HTTP header framing"
+        raise ValueError(msg)
+    raw_lines = head.split(eol)
+    if any(b"\r" in part or b"\n" in part for part in raw_lines):
+        msg = "Invalid HTTP header framing"
+        raise ValueError(msg)
+    line, *headers = raw_lines
     method, _, rest = line.partition(b" ")
     target, space, version = rest.rpartition(b" ")
     if not space:
@@ -69,14 +138,22 @@ def decode_request(raw_http_request: str) -> Request:
     if version not in {b"HTTP/1.0", b"HTTP/1.1"}:
         msg = "Invalid HTTP protocol"
         raise ValueError(msg)
-    full_target = target.decode()
-    if not full_target.isprintable():
+    if (
+        not target
+        or target != target.strip(b" ")
+        or b"#" in target
+        or not target.decode().isprintable()
+    ):
         msg = "Invalid HTTP request target"
         raise ValueError(msg)
-    path, _, query = full_target.partition("?")
+    raw_path, _, raw_query = target.partition(b"?")
+    decoded_path = unquote_to_bytes(raw_path)
+    if any(byte < _ASCII_SPACE or byte == _ASCII_DEL for byte in decoded_path):
+        msg = "Invalid HTTP request target"
+        raise ValueError(msg)
 
     # The daemon can send a decoded path with spaces and UTF-8. h11 expects a URI.
-    uri = quote_from_bytes(target, safe="/%:?#[]@!$&'()*+,;=").encode("ascii")
+    uri = quote_from_bytes(target, safe="/%:?[]@!$&'()*+,;=").encode("ascii")
     request_line = b" ".join((method, uri, version))
     parser = h11.Connection(h11.SERVER)
     try:
@@ -97,15 +174,15 @@ def decode_request(raw_http_request: str) -> Request:
     if length is not None and int(length) != len(body):
         msg = "HTTP body does not match Content-Length"
         raise ValueError(msg)
-    host = fields.get(b"host", b"localhost").decode()
-    authority = urlsplit("//" + host)
+    host = _header_value(fields.get(b"host", b"localhost"))
+    server_name, server_port = _parse_host(host)
     environ = {
         "REQUEST_METHOD": event.method.decode("ascii"),
         "SERVER_PROTOCOL": version.decode("ascii"),
-        "SERVER_NAME": authority.hostname or host,
-        "SERVER_PORT": str(80 if authority.port is None else authority.port),
-        "PATH_INFO": unquote_to_bytes(path).decode("latin-1"),
-        "QUERY_STRING": query,
+        "SERVER_NAME": server_name,
+        "SERVER_PORT": str(server_port),
+        "PATH_INFO": decoded_path.decode("latin-1"),
+        "QUERY_STRING": raw_query.decode("latin-1"),
         "wsgi.input": BytesIO(body),
         "wsgi.input_terminated": True,
         "wsgi.url_scheme": "http",
@@ -122,10 +199,28 @@ def decode_request(raw_http_request: str) -> Request:
         elif key in environ:
             msg = f"Duplicate HTTP header: {name.decode('ascii')}"
             raise ValueError(msg)
-        environ[key] = value.decode()
+        decoded = _header_value(value)
+        if name == b"cookie" and key in environ:
+            environ[key] = f"{environ[key]}; {decoded}"
+        else:
+            environ[key] = decoded
     if length is None and body:
         environ["CONTENT_LENGTH"] = str(len(body))
     return _BufferedRequest(environ)
+
+
+def decode_request(raw_http_request: str) -> Request:
+    """Decode the buffered request supplied by the daemon. The caller closes it."""
+    return _decode_bytes(binascii.unhexlify(raw_http_request))
+
+
+def pop_request(call: _RawHTTPRequest) -> Request:
+    """Decode call.raw_http_request and drop the hex string immediately."""
+    try:
+        raw = binascii.unhexlify(call.raw_http_request)
+    finally:
+        call.raw_http_request = ""
+    return _decode_bytes(raw)
 
 
 def _chunk(value: object) -> bytes:
@@ -182,77 +277,146 @@ async def _close_in_worker(response: Response) -> None:
     await close_in_worker(lambda: context.run(release))
 
 
-def _owned_items(body: Iterable, mark_body_closed: Callable[[], None]) -> Generator:
+def _owned_items(
+    body: Iterable[str | bytes],
+    close_body: Callable[[], None] | None = None,
+    *,
+    max_hex_bytes: int | None = None,
+) -> Generator[str | bytes, None, None]:
     iterator = iter(body)
     try:
         # A 'yield from' would close the child a second time when this view is closed.
-        for item in iterator:  # ruff: ignore[yield-in-for-loop]
+        for item in iterator:
+            if max_hex_bytes is not None:
+                max_hex_bytes -= 2 * len(_chunk(item))
+                if max_hex_bytes < 0:
+                    raise frame_limit_error()
             yield item
+            del item
     finally:
-        if close := getattr(iterator, "close", None):
-            if iterator is body and not isinstance(iterator, GeneratorType):
-                mark_body_closed()
-            close()
+        if iterator is body and close_body is not None:
+            close_body()
+        elif callable(stop := getattr(iterator, "close", None)):
+            stop()
+
+
+def _encoded_items(response: Response) -> Generator[str | bytes, None, None]:
+    # Werkzeug get_data() calls iter_encoded twice when materializing a stream.
+    if (
+        type(response).get_data is Response.get_data
+        and response.implicit_sequence_conversion
+        and not response.direct_passthrough
+    ):
+        yield from _owned_items(response.iter_encoded())
+    else:
+        yield response.get_data()
 
 
 def _custom_encoding(
-    response: Response, mark_body_closed: Callable[[], None]
-) -> Generator:
+    response: Response, close_body: Callable[[], None], max_frame_bytes: int | None
+) -> Generator[str | bytes, None, None]:
     body = response.response
-    if not isinstance(body, Iterator) or not hasattr(body, "close"):
-        yield response.get_data()
+    if isinstance(body, str | bytes | bytearray | memoryview | list | tuple):
+        yield from _encoded_items(response)
         return
+    # A get_data override can call super() and cache the entire stream before
+    # returning. Incremental iter_encoded output is bounded after compression.
+    custom_get_data = type(response).get_data is not Response.get_data
+    source = _owned_items(
+        body, close_body, max_hex_bytes=max_frame_bytes if custom_get_data else None
+    )
     # Werkzeug.make_sequence registers the old body's close as a response callback.
     # Give it a generator whose finalization already occurs on the iterator's thread.
-    with closing(_owned_items(body, mark_body_closed)) as source:
-        response.response = source
-        try:
-            yield response.get_data()
-        finally:
-            if response.response is source:
-                response.response = body
+    response.response = cast("Iterable[str] | Iterable[bytes]", source)
+    try:
+        with closing(source):
+            yield from _encoded_items(response)
+    finally:
+        if response.response is source:
+            response.response = body
+        close_body()
 
 
-async def _sync_chunks(items: Generator) -> AsyncGenerator[bytes, None]:
+async def _aclose(stop: Callable[[], object], scope: CancelScope) -> None:
+    session = get_current_session()
+    shield = scope.shield
+    scope.shield = True
+    try:
+        async with session.protect_cleanup() if session is not None else nullcontext():
+            # A TaskGroup spanning a yield can wrap GeneratorExit in a group.
+            with suppress(GeneratorExit):
+                result = stop()
+                if isawaitable(result):
+                    await result
+    finally:
+        scope.shield = shield
+
+
+async def _async_chunks(
+    source: AsyncIterable, scope: CancelScope
+) -> AsyncGenerator[bytes, None]:
+    iterator = aiter(source)
+    try:
+        async for item in iterator:
+            yield _chunk(item)
+            del item
+    finally:
+        if iterator is not source:
+            stop = getattr(iterator, "aclose", None)
+            if not callable(stop):
+                stop = getattr(iterator, "close", None)
+            if callable(stop):
+                await _aclose(stop, scope)
+
+
+async def _sync_chunks(
+    items: Generator[str | bytes, None, None],
+) -> AsyncGenerator[bytes, None]:
     # A synchronous generator may open a cursor or set a ContextVar on its first read.
     # Keep its reads and finalization in one thread without prefetching another chunk.
-    limiter = _sync_bodies.get(None)
-    if limiter is None:
-        limiter = CapacityLimiter(8)
-        _sync_bodies.set(limiter)
+    await checkpoint()
     loop = asyncio.get_running_loop()
     context = copy_context()
     end = object()
 
-    async with limiter:
-        with ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="dify-http-body"
-        ) as worker:
+    async with loop_semaphore(_sync_bodies):
+        worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dify-http-body")
+        try:
+            while True:
+                await checkpoint()
+                item = await loop.run_in_executor(worker, context.run, next, items, end)
+                if item is end:
+                    break
+                yield _chunk(item)  # ruff: ignore[yield-in-context-manager-in-async-generator]
+                del item
+        finally:
+            # Queue close behind the last read before releasing this thread's slot.
             try:
-                while (
-                    item := await loop.run_in_executor(
-                        worker, context.run, next, items, end
-                    )
-                ) is not end:
-                    yield _chunk(item)  # ruff: ignore[yield-in-context-manager-in-async-generator]
-            finally:
-                # Submit behind any read that was in progress when cancellation arrived.
                 await wait_for_close(
                     loop.run_in_executor(worker, context.run, items.close)
                 )
+            finally:
+                worker.shutdown(wait=False)
 
 
 @asynccontextmanager
 async def response_chunks(
-    response: Response, *, encoded: bool = False
+    response: Response, *, encoded: bool = False, max_frame_bytes: int | None = None
 ) -> AsyncGenerator[AsyncIterator[bytes], None]:
     """Own the Werkzeug response and release it in the request's original task."""
     body = response.response
     body_closed = False
+    custom = encoded and (
+        type(response).get_data is not Response.get_data
+        or type(response).iter_encoded is not Response.iter_encoded
+    )
 
-    def mark_body_closed() -> None:
+    def close_body() -> None:
         nonlocal body_closed
+        if body_closed or not callable(stop := getattr(body, "close", None)):
+            return
         body_closed = True
+        stop()
 
     def close_response() -> None:
         if not body_closed or response.response is not body:
@@ -267,42 +431,31 @@ async def response_chunks(
             if response.response is consumed:
                 consumed.close()
 
-    def close_body_before_worker() -> None:
-        if (
-            vars(response).get(_WORKER_CALLBACKS)
-            and not body_closed
-            and response.response is body
-            and (stop := getattr(body, "close", None))
-        ):
-            if not isinstance(body, GeneratorType):
-                mark_body_closed()
-            stop()
-
     async with AsyncExitStack() as owners:
+        # Enter before any generator scopes, exit after all response callbacks.
+        scope = owners.enter_context(CancelScope())
+        # Keep the three cleanup steps independent. Werkzeug's Response.close()
+        # skips its callbacks if it has to close a body that raises.
         owners.callback(close_response)
         owners.push_async_callback(_close_in_worker, response)
-        owners.callback(close_body_before_worker)
+        owners.callback(close_body)
         if isinstance(body, AsyncIterable):
-            if stop := getattr(body, "aclose", None):
-                owners.push_async_callback(stop)
-            iterator = aiter(body)
-            if iterator is not body and (stop := getattr(iterator, "aclose", None)):
-                owners.push_async_callback(stop)
-
-            async def chunks() -> AsyncGenerator[bytes, None]:
-                async for item in iterator:
-                    yield _chunk(item)
-
-            parts = chunks()
+            if callable(stop := getattr(body, "aclose", None)):
+                body_closed = True
+                owners.push_async_callback(_aclose, stop, scope)
+            parts = _async_chunks(body, scope)
+            if custom:
+                parts = _encode_async_body(response, parts, max_frame_bytes)
         elif encoded and (
-            type(response).get_data is not Response.get_data
-            or type(response).iter_encoded is not Response.iter_encoded
+            custom
             or response.direct_passthrough
             or not response.implicit_sequence_conversion
         ):
             # Trigger serializes the public, encoded Werkzeug body. A response
             # subclass may supply compression or its own complete representation.
-            parts = _sync_chunks(_custom_encoding(response, mark_body_closed))
+            parts = _sync_chunks(
+                _custom_encoding(response, close_body, max_frame_bytes)
+            )
         elif isinstance(body, str | bytes | bytearray | memoryview | list | tuple):
 
             async def buffered() -> AsyncGenerator[bytes, None]:  # ruff: ignore[unused-async]
@@ -312,49 +465,79 @@ async def response_chunks(
 
             parts = buffered()
         else:
-            parts = _sync_chunks(_owned_items(body, mark_body_closed))
-        async with aclosing(parts):
+            parts = _sync_chunks(_owned_items(body, close_body))
+        try:
             yield parts
+        finally:
+            # Cancellation during encoder cleanup must not mask a pending error.
+            scope.shield = True
+            await parts.aclose()
+    await checkpoint_if_cancelled()
 
 
-def _check_hex_size(size: int, max_frame_bytes: int | None) -> None:
-    # The outer JSON frame adds more bytes. Output checks its final encoded size.
-    if max_frame_bytes is not None and size * 2 > max_frame_bytes:
-        msg = "Output exceeds the configured frame limit"
-        raise ValueError(msg)
+async def _collect_body(
+    chunks: AsyncIterator[bytes], max_hex_bytes: int | None
+) -> bytes:
+    limit = sys.maxsize if max_hex_bytes is None else max_hex_bytes // 2
+    return await read_limited(chunks, limit, str(frame_limit_error()))
 
 
-async def collect_body(
-    chunks: AsyncIterator[bytes], max_frame_bytes: int | None
-) -> bytearray:
-    body = bytearray()
-    async for chunk in chunks:
-        _check_hex_size(len(body) + len(chunk), max_frame_bytes)
-        body.extend(chunk)
-    return body
+async def _encode_async_body(
+    response: Response, chunks: AsyncGenerator[bytes, None], limit: int | None
+) -> AsyncGenerator[bytes, None]:
+    # Werkzeug encoders are synchronous. Give them the bounded Trigger body once.
+    async with aclosing(chunks):
+        data = await _collect_body(chunks, limit)
+    original = response.response
+    response.response = [data]
+    del data
+    try:
+        async with aclosing(_sync_chunks(_encoded_items(response))) as encoded:
+            async for item in encoded:
+                yield item  # ruff: ignore[yield-in-context-manager-in-async-generator]
+    finally:
+        response.response = original
 
 
 async def encode_response(
-    response: Response, *, max_frame_bytes: int | None = None
+    response: Response, *, method: str = "GET", max_frame_bytes: int | None = None
 ) -> str:
     """Return the complete Trigger HTTP response as hex, closing its body afterward."""
-    async with response_chunks(response, encoded=True) as chunks:
-        body = await collect_body(chunks, max_frame_bytes)
+    async with response_chunks(
+        response, encoded=True, max_frame_bytes=max_frame_bytes
+    ) as chunks:
+        bodyless = response.status_code in BODYLESS_STATUSES or method == "HEAD"
+        body = b"" if bodyless else await _collect_body(chunks, max_frame_bytes)
         headers = [
             (name.encode("ascii"), value.encode())
             for name, value in response.headers
             if name.lower() not in {"content-length", "transfer-encoding"}
         ]
-        headers.append((b"Content-Length", str(len(body)).encode("ascii")))
+        if not bodyless or response.status_code == HTTPStatus.RESET_CONTENT:
+            headers.append((b"Content-Length", str(len(body)).encode("ascii")))
+        elif (
+            method == "HEAD"
+            and response.status_code not in BODYLESS_STATUSES
+            and response.content_length is not None
+        ):
+            headers.append((
+                b"Content-Length",
+                str(response.content_length).encode("ascii"),
+            ))
         writer = h11.Connection(h11.SERVER)
+        if method == "HEAD":
+            # h11 uses the request method to allow a length without a body.
+            writer.receive_data(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            writer.next_event()
         try:
             head = writer.send(
                 h11.Response(status_code=response.status_code, headers=headers)
             )
-            data = writer.send(h11.Data(data=bytes(body)))
+            data = b"" if bodyless else writer.send(h11.Data(data=body))
             end = writer.send(h11.EndOfMessage())
         except h11.ProtocolError as exc:
             raise ValueError(str(exc)) from exc
         parts = (head or b"", data or b"", end or b"")
-        _check_hex_size(sum(map(len, parts)), max_frame_bytes)
+        if max_frame_bytes is not None and 2 * sum(map(len, parts)) > max_frame_bytes:
+            raise frame_limit_error()
         return b"".join(parts).hex()

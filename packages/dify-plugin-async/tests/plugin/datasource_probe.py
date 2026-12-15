@@ -46,6 +46,7 @@ def content(
         msg = "content interrupted"
         raise ValueError(msg)
     yield owner.create_json_message(page.model_dump())
+    yield {"type": "text", "message": {"text": page.page_id}, "meta": None}
 
 
 class Probe(documents.ContractDocuments):

@@ -113,20 +113,13 @@ curl -si -H 'Content-Type: application/json' --data-binary "@$matrix/request.jso
     http://127.0.0.1:48543/invoke
 ```
 
-The alpha SDK currently accepts only `local`.
-Verify that each other mode fails during configuration and leaves stdout empty.
+Repeat both probes with the async Tool.
+Restart the TCP listener before the first command and stop the plugin before starting the second.
+Expect the same declarations and session responses.
 
 ```bash
-(
-    cd "$matrix/tool"
-    for mode in remote serverless; do
-        if INSTALL_METHOD="$mode" REMOTE_INSTALL_HOST=127.0.0.1 REMOTE_INSTALL_PORT=48542 \
-            REMOTE_INSTALL_KEY=loopback SERVERLESS_HOST=127.0.0.1 SERVERLESS_PORT=48543 \
-            .venv/bin/python -m main </dev/null >"$matrix/$mode.stdout" 2>"$matrix/$mode.stderr"; then
-            exit 1
-        fi
-        test ! -s "$matrix/$mode.stdout"
-        rg -F "Input should be 'local'" "$matrix/$mode.stderr"
-    done
-)
+(cd "$matrix/tool" && INSTALL_METHOD=remote REMOTE_INSTALL_HOST=127.0.0.1 \
+    REMOTE_INSTALL_PORT=48542 REMOTE_INSTALL_KEY=loopback .venv/bin/python -m main)
+(cd "$matrix/tool" && INSTALL_METHOD=serverless SERVERLESS_HOST=127.0.0.1 \
+    SERVERLESS_PORT=48543 .venv/bin/python -m main)
 ```

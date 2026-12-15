@@ -6,16 +6,22 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from werkzeug import Request, Response
 
-from .declarations import ProviderCall, declaration, implementation, implementations
-from .http_message import decode_request, encode_response
+from .declarations import (
+    ProviderCall,
+    ProviderRequest,
+    implementation,
+    implementations,
+    load_members,
+)
+from .http_message import encode_response, pop_request, response_chunks
 from .oauth import DynamicSelect, TriggerOAuthProvider
+from .provider_actions import ParameterOptionsRequest
 from .session import Session
 from .tool_schema import CredentialType, ParameterOption
 
-_JSON_MAPPING = TypeAdapter(Mapping[str, Any])
-
 
 class Subscription(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
     expires_at: int = -1
     endpoint: str
     parameters: Mapping[str, Any] | None = None
@@ -28,7 +34,7 @@ class UnsubscribeResult(BaseModel):
 
 
 class EventDispatch(BaseModel):
-    model_config = ConfigDict(arbitrary_types_allowed=True)
+    model_config = ConfigDict(arbitrary_types_allowed=True, hide_input_in_errors=True)
     user_id: str = ""
     events: list[str] = Field(default_factory=list)
     response: Response
@@ -36,7 +42,13 @@ class EventDispatch(BaseModel):
 
 
 class Variables(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
     variables: Mapping[str, Any]
+
+
+# Only the public dispatch fields belong on the wire, even for plugin subclasses.
+_DISPATCH = TypeAdapter(EventDispatch)
+_VARIABLES = TypeAdapter(Mapping[str, Any])
 
 
 class TriggerError(Exception):
@@ -48,7 +60,7 @@ class _SubscriptionOperationError(TriggerError):
         self,
         message: str,
         error_code: str | None = None,
-        external_response: dict | None = None,
+        external_response: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.error_code = error_code
@@ -246,37 +258,26 @@ class TriggerInvokeEventRequest(ProviderCall):
     credential_type: CredentialType = CredentialType.API_KEY
     subscription: Subscription
     raw_http_request: str
-    parameters: dict
-    payload: dict = Field(default_factory=dict)
+    parameters: dict[str, Any]
+    payload: dict[str, Any] = Field(default_factory=dict)
 
 
-class TriggerDispatchEventRequest(BaseModel):
-    model_config = ConfigDict(hide_input_in_errors=True)
-    provider: str
+class TriggerDispatchEventRequest(ProviderRequest):
     subscription: Subscription
-    credentials: dict | None
+    credentials: dict[str, Any] | None
     credential_type: CredentialType | None
     raw_http_request: str
-    user_id: str
 
 
 class TriggerSubscribeRequest(ProviderCall):
     credential_type: CredentialType
     endpoint: str
-    parameters: dict
+    parameters: dict[str, Any]
 
 
 class TriggerRefreshRequest(ProviderCall):
     credential_type: CredentialType
     subscription: Subscription
-
-
-class TriggerUnsubscribeRequest(TriggerRefreshRequest):
-    """Delete an existing subscription."""
-
-
-class TriggerValidateProviderCredentialsRequest(ProviderCall):
-    """Validate an API key for subscriptions."""
 
 
 @dataclass(slots=True)
@@ -291,13 +292,13 @@ class Triggers:
     def __init__(self) -> None:
         self.providers: dict[str, _Provider] = {}
 
-    def load(self, entry: dict) -> str:
+    def load(self, entry: dict[str, Any]) -> str:
         name = entry["identity"]["name"]
         if name in self.providers:
             msg = f"Trigger provider `{name}` is already registered"
             raise ValueError(msg)
         source = entry["extra"]["python"]["source"]
-        handler = implementation([source], Trigger)
+        handler = implementation(source, Trigger)
         constructor = entry.get("subscription_constructor")
         constructor_source = source
         constructors = implementations(
@@ -324,22 +325,10 @@ class Triggers:
             )
             raise ValueError(msg)
 
-        events = {}
-        for path in entry.get("events", []):
-            event = declaration(path)
-            event_name = event["identity"]["name"]
-            if event_name in events:
-                msg = (
-                    f"Event `{event_name}` is already registered for provider `{name}`"
-                )
-                raise ValueError(msg)
-            events[event_name] = implementation(
-                [event["extra"]["python"]["source"]], Event
-            )
         self.providers[name] = _Provider(
             handler,
             constructors[0] if constructors else None,
-            events,
+            load_members(entry, "events", Event, reject_duplicates=True),
             constructor is not None and constructor.get("oauth_schema") is not None,
         )
         return name
@@ -351,16 +340,20 @@ class Triggers:
         return self.providers[name]
 
     def _constructor(
-        self, provider: str, runtime: TriggerSubscriptionConstructorRuntime
+        self, session: Session, call: ProviderCall, credential_type: CredentialType
     ) -> TriggerSubscriptionConstructor:
-        constructor = self._provider(provider).constructor
+        constructor = self._provider(call.provider).constructor
         if constructor is None:
             msg = (
-                f"Trigger provider `{provider}` does not define a "
+                f"Trigger provider `{call.provider}` does not define a "
                 "subscription constructor"
             )
             raise ValueError(msg)
-        return constructor(runtime)
+        return constructor(
+            TriggerSubscriptionConstructorRuntime(
+                session, credential_type, call.credentials
+            )
+        )
 
     def oauth_provider(
         self, provider: str, session: Session
@@ -375,38 +368,30 @@ class Triggers:
         return None
 
     def option_target(
-        self,
-        provider: str,
-        action: str,
-        session: Session,
-        credentials: dict,
-        credential_type: CredentialType,
+        self, session: Session, request: ParameterOptionsRequest
     ) -> Event | TriggerSubscriptionConstructor | None:
-        if action == "provider":
-            return self._constructor(
-                provider,
-                TriggerSubscriptionConstructorRuntime(
-                    session, credential_type, credentials
-                ),
+        if request.provider_action == "provider":
+            return self._constructor(session, request, request.credential_type)
+        entry = self.providers.get(request.provider)
+        event = entry.events.get(request.provider_action) if entry else None
+        if event is None:
+            return None
+        return event(
+            EventRuntime(
+                session,
+                request.credential_type,
+                Subscription(endpoint="NO_SUBSCRIPTION"),
+                request.credentials,
             )
-        entry = self.providers.get(provider)
-        if entry and action in entry.events:
-            return entry.events[action](
-                EventRuntime(
-                    session,
-                    credential_type,
-                    Subscription(endpoint="NO_SUBSCRIPTION"),
-                    credentials,
-                )
-            )
-        return None
+        )
 
     async def dispatch(
-        self, session: Session, data: dict
-    ) -> AsyncGenerator[dict, None]:
+        self, session: Session, data: dict[str, Any]
+    ) -> AsyncGenerator[dict[str, Any], None]:
         match data.get("action"):
             case "invoke_trigger_event":
                 call = TriggerInvokeEventRequest.model_validate(data)
+                del data
                 events = self._provider(call.provider).events
                 if call.event not in events:
                     msg = (
@@ -421,7 +406,7 @@ class Triggers:
                         call.credentials,
                     )
                 )
-                with decode_request(call.raw_http_request) as request:
+                with pop_request(call) as request:
                     try:
                         result = await event.on_event(
                             request=request,
@@ -432,7 +417,7 @@ class Triggers:
                         output = {"variables": {}, "cancelled": True}
                     else:
                         output = {
-                            "variables": _JSON_MAPPING.dump_python(
+                            "variables": _VARIABLES.dump_python(
                                 result.variables, mode="json"
                             ),
                             "cancelled": False,
@@ -440,6 +425,7 @@ class Triggers:
                 yield output
             case "dispatch_trigger_event":
                 call = TriggerDispatchEventRequest.model_validate(data)
+                del data
                 handler = self._provider(call.provider).handler(
                     TriggerRuntime(
                         session,
@@ -447,30 +433,30 @@ class Triggers:
                         call.credentials,
                     )
                 )
-                with decode_request(call.raw_http_request) as request:
+                with pop_request(call) as request:
                     dispatched = await handler.dispatch_event(
                         subscription=call.subscription, request=request
                     )
-                    response = await encode_response(
-                        dispatched.response,
-                        max_frame_bytes=session.config.MAX_OUTPUT_FRAME_BYTES,
+                    response = dispatched.response
+                    try:
+                        result = _DISPATCH.dump_python(
+                            dispatched, mode="json", exclude={"response"}
+                        )
+                        result["response"] = ""
+                        remaining = session.frames.remaining(result)
+                    except BaseException:
+                        async with response_chunks(response, encoded=True):
+                            pass
+                        raise
+                    result["response"] = await encode_response(
+                        response,
+                        method=request.method,
+                        max_frame_bytes=remaining,
                     )
-                yield {
-                    "user_id": dispatched.user_id,
-                    "events": dispatched.events,
-                    "response": response,
-                    "payload": _JSON_MAPPING.dump_python(
-                        dispatched.payload, mode="json"
-                    ),
-                }
+                yield result
             case "validate_trigger_credentials":
-                call = TriggerValidateProviderCredentialsRequest.model_validate(data)
-                constructor = self._constructor(
-                    call.provider,
-                    TriggerSubscriptionConstructorRuntime(
-                        session, CredentialType.API_KEY, call.credentials
-                    ),
-                )
+                call = ProviderCall.model_validate(data)
+                constructor = self._constructor(session, call, CredentialType.API_KEY)
                 await constructor.validate_api_key(credentials=call.credentials)
                 yield {"result": True}
             case (
@@ -478,18 +464,12 @@ class Triggers:
                 | "refresh_trigger"
                 | "unsubscribe_trigger" as action
             ):
-                if action == "subscribe_trigger":
-                    call = TriggerSubscribeRequest.model_validate(data)
-                elif action == "refresh_trigger":
-                    call = TriggerRefreshRequest.model_validate(data)
-                else:
-                    call = TriggerUnsubscribeRequest.model_validate(data)
-                constructor = self._constructor(
-                    call.provider,
-                    TriggerSubscriptionConstructorRuntime(
-                        session, call.credential_type, call.credentials
-                    ),
-                )
+                call = (
+                    TriggerSubscribeRequest
+                    if action == "subscribe_trigger"
+                    else TriggerRefreshRequest
+                ).model_validate(data)
+                constructor = self._constructor(session, call, call.credential_type)
                 if isinstance(call, TriggerSubscribeRequest):
                     subscription = await constructor.create_subscription(
                         endpoint=call.endpoint,
@@ -497,14 +477,13 @@ class Triggers:
                         credentials=call.credentials,
                         credential_type=call.credential_type,
                     )
-                elif isinstance(call, TriggerUnsubscribeRequest):
-                    subscription = await constructor.delete_subscription(
-                        subscription=call.subscription,
-                        credentials=call.credentials,
-                        credential_type=call.credential_type,
-                    )
                 else:
-                    subscription = await constructor.refresh_subscription(
+                    operation = (
+                        constructor.delete_subscription
+                        if action == "unsubscribe_trigger"
+                        else constructor.refresh_subscription
+                    )
+                    subscription = await operation(
                         subscription=call.subscription,
                         credentials=call.credentials,
                         credential_type=call.credential_type,

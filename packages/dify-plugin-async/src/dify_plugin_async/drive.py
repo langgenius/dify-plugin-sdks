@@ -1,13 +1,12 @@
 from collections.abc import AsyncGenerator
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from pydantic import BaseModel
 
-from .datasource import DatasourceMessage, DatasourceProvider, DatasourceRuntime
-from .session import Session
+from .datasource import Datasource, DatasourceMessage, DatasourceProvider
 from .tool import ToolLike
 
-type _DriveMessage = dict | BaseModel
+type _DriveMessage = dict[str, Any] | BaseModel
 
 __all__ = [
     "DatasourceProvider",
@@ -46,7 +45,7 @@ class OnlineDriveFileBucket(BaseModel):
     bucket: str | None = None
     files: list[OnlineDriveFile]
     is_truncated: bool
-    next_page_parameters: dict | None = None
+    next_page_parameters: dict[str, Any] | None = None
 
 
 class OnlineDriveBrowseFilesResponse(BaseModel):
@@ -57,7 +56,7 @@ class OnlineDriveBrowseFilesRequest(BaseModel):
     bucket: str | None = None
     prefix: str | None
     max_keys: int = 20
-    next_page_parameters: dict | None = None
+    next_page_parameters: dict[str, Any] | None = None
 
 
 class OnlineDriveDownloadFileRequest(BaseModel):
@@ -65,17 +64,8 @@ class OnlineDriveDownloadFileRequest(BaseModel):
     id: str
 
 
-class OnlineDriveDatasource(ToolLike[DatasourceMessage]):
+class OnlineDriveDatasource(Datasource, ToolLike[DatasourceMessage]):
     response_type = DatasourceMessage
-
-    def __init__(self, credentials: dict, session: Session) -> None:
-        self.runtime = DatasourceRuntime(
-            credentials=credentials,
-            user_id=session.user_id,
-            session_id=session.session_id,
-        )
-        self.credentials = self.runtime.credentials
-        self.session = session
 
     @property
     def accepts_download_chunks(self) -> bool:
@@ -83,11 +73,9 @@ class OnlineDriveDatasource(ToolLike[DatasourceMessage]):
         return False
 
     async def browse_files(
-        self, request: dict | OnlineDriveBrowseFilesRequest
-    ) -> dict | BaseModel:
-        return await self._browse_files(
-            OnlineDriveBrowseFilesRequest.model_validate(request)
-        )
+        self, request: OnlineDriveBrowseFilesRequest
+    ) -> _DriveMessage:
+        return await self._browse_files(request)
 
     async def _browse_files(
         self, request: OnlineDriveBrowseFilesRequest
@@ -96,11 +84,9 @@ class OnlineDriveDatasource(ToolLike[DatasourceMessage]):
         raise NotImplementedError(msg)
 
     def download_file(
-        self, request: dict | OnlineDriveDownloadFileRequest
+        self, request: OnlineDriveDownloadFileRequest
     ) -> AsyncGenerator[_DriveMessage, None]:
-        return self._download_file(
-            OnlineDriveDownloadFileRequest.model_validate(request)
-        )
+        return self._download_file(request)
 
     def _download_file(
         self, request: OnlineDriveDownloadFileRequest

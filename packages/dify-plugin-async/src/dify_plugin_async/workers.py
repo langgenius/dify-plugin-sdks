@@ -1,66 +1,38 @@
 import asyncio
-from collections.abc import Callable
-from weakref import ReferenceType, ref
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager, suppress
+from contextvars import copy_context
+from typing import NoReturn
 
-from anyio import CancelScope
-from anyio.lowlevel import RunVar
+from anyio import CancelScope, Semaphore
+from anyio.lowlevel import RunVar, checkpoint_if_cancelled
 
-_slots = RunVar[ReferenceType[asyncio.Semaphore]]("dify_blocking_workers")
-
-
-async def wait_for_close(finished: asyncio.Future) -> None:
-    """Finish required cleanup before propagating cancellation to its owner."""
-    cancelled = None
-    with CancelScope(shield=True):
-        while not finished.done():
-            try:
-                await asyncio.wait({finished})
-            except asyncio.CancelledError as exc:
-                cancelled = exc
-    if cancelled is not None:
-        raise cancelled from finished.exception()
-    finished.result()
+_slots = RunVar[Semaphore]("dify_blocking_workers")
 
 
-async def close_in_worker(operation: Callable[[], object]) -> None:
-    started = False
-
-    def close() -> None:
-        nonlocal started
-        started = True
-        operation()
-
-    cancelled = None
-    while not started:
-        submitted = asyncio.create_task(run_blocking(close, wait_on_cancel=True))
-        try:
-            await wait_for_close(submitted)
-        except asyncio.CancelledError as exc:
-            # Loop shutdown can cancel the submission before a worker becomes free.
-            if started or not submitted.cancelled():
-                raise
-            cancelled = exc
-    if cancelled is not None:
-        raise cancelled
-
-
-async def run_blocking[T](
-    operation: Callable[[], T],
-    *,
-    wait_on_cancel: bool = False,
-    stop_on_cancel: Callable[[], None] | None = None,
-) -> T:
-    """Hold capacity until the worker finishes. A stop callback signals it and waits."""
-    # A contended asyncio semaphore retains its loop. In-flight work owns it.
-    saved = _slots.get(None)
-    slots = saved() if saved is not None else None
-    if slots is None:
-        slots = asyncio.Semaphore(8)
-        _slots.set(ref(slots))
-    await slots.acquire()
+@asynccontextmanager
+async def closing_stream[T: AsyncGenerator](stream: T) -> AsyncGenerator[T, None]:
     try:
-        work = asyncio.get_running_loop().run_in_executor(None, operation)
-    except RuntimeError:
+        yield stream
+    finally:
+        # A TaskGroup spanning a yield can include GeneratorExit in its error group.
+        with suppress(GeneratorExit):
+            await stream.aclose()
+
+
+def loop_semaphore(var: RunVar[Semaphore]) -> Semaphore:
+    if (slots := var.get(None)) is None:
+        slots = Semaphore(8, fast_acquire=True)
+        var.set(slots)
+    return slots
+
+
+def _submit[T](slots: Semaphore, operation: Callable[[], T]) -> asyncio.Future[T]:
+    try:
+        work = asyncio.get_running_loop().run_in_executor(
+            None, copy_context().run, operation
+        )
+    except BaseException:
         slots.release()
         raise
 
@@ -70,17 +42,91 @@ async def run_blocking[T](
             result.exception()
 
     work.add_done_callback(finished)
+    return work
+
+
+async def wait_shielded(
+    finished: asyncio.Future,
+    cancelled: asyncio.CancelledError | None = None,
+) -> asyncio.CancelledError | None:
+    with CancelScope(shield=True):
+        while not finished.done():
+            try:
+                await asyncio.wait({finished})
+            except asyncio.CancelledError as exc:
+                cancelled = cancelled or exc
+    return cancelled
+
+
+def _reraise_cancelled(
+    finished: asyncio.Future, cancelled: asyncio.CancelledError
+) -> NoReturn:
+    if not finished.cancelled() and (cause := finished.exception()) is not None:
+        raise cancelled from cause
+    raise cancelled
+
+
+async def checkpoint() -> None:
+    await checkpoint_if_cancelled()
+    if (task := asyncio.current_task()) is not None and task.cancelling():
+        await asyncio.sleep(0)
+
+
+async def wait_for_close(
+    finished: asyncio.Future, cancelled: asyncio.CancelledError | None = None
+) -> None:
+    """Finish required cleanup before propagating cancellation to its owner."""
+    cancelled = await wait_shielded(finished, cancelled)
+    if cancelled is None:
+        try:
+            await checkpoint_if_cancelled()
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        _reraise_cancelled(finished, cancelled)
+    finished.result()
+
+
+async def close_in_worker(operation: Callable[[], object]) -> None:
+    """Run required blocking cleanup on a worker, even if cancelled while queued."""
+    slots = loop_semaphore(_slots)
+    cancelled = None
+    with CancelScope(shield=True):
+        while True:
+            try:
+                await slots.acquire()
+                break
+            except asyncio.CancelledError as exc:
+                cancelled = cancelled or exc
+        try:
+            work = _submit(slots, operation)
+        except Exception as exc:
+            if cancelled is not None:
+                raise cancelled from exc
+            raise
+    await wait_for_close(work, cancelled)
+
+
+async def run_blocking[T](
+    operation: Callable[[], T],
+    *,
+    wait_on_cancel: bool = False,
+    stop_on_cancel: Callable[[], None] | None = None,
+) -> T:
+    """Hold capacity until the worker finishes. A stop callback signals it and waits."""
+    await checkpoint()
+    slots = loop_semaphore(_slots)
+    await slots.acquire()
+    work = _submit(slots, operation)
     try:
         return await asyncio.shield(work)
-    except asyncio.CancelledError:
-        if stop_on_cancel is not None:
-            stop_on_cancel()
-        if wait_on_cancel or stop_on_cancel is not None:
-            # The caller owns a resource the worker still uses.
-            with CancelScope(shield=True):
-                while not work.done():
-                    try:
-                        await asyncio.wait({work})
-                    except asyncio.CancelledError:
-                        continue
+    except asyncio.CancelledError as exc:
+        if stop_on_cancel is not None or wait_on_cancel:
+            try:
+                if stop_on_cancel is not None:
+                    stop_on_cancel()
+            finally:
+                # The caller owns a resource the worker still uses.
+                await wait_shielded(work)
+            _reraise_cancelled(work, exc)
         raise

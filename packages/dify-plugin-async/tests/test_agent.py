@@ -3,10 +3,26 @@ import base64
 import os
 import shutil
 import sys
+from collections.abc import AsyncGenerator
+from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import tiktoken
 
+from dify_plugin_async import (
+    ToolEntity,
+    ToolInvokeMessage,
+    ToolSelector,
+    Usage,
+)
+from dify_plugin_async.agent import AgentRuntime, Agents, AgentStrategy
+from dify_plugin_async.frames import encode_frame, session_message
+from dify_plugin_async.model_schema import ModelSchema
+
+from .plugin.agent.agents.echo import EchoAgent
+from .sessions import action_session
 from .wire import receive, reply, results, send, startup
 
 
@@ -18,7 +34,9 @@ async def _agent_responses(python: str, directory: Path) -> dict[str, list[dict]
         cwd=directory,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
     )
+    completed = False
     try:
         manifest = await startup(process, "Installed agent: contract_agents")
         assert manifest["plugins"]["agent_strategies"] == ["agents/provider.yaml"]
@@ -45,6 +63,12 @@ async def _agent_responses(python: str, directory: Path) -> dict[str, list[dict]
                 assert outgoing["session_id"] == session
                 call = outgoing["data"]["data"]
                 assert call["type"] == "tool"
+                assert call["request"] == {
+                    "tool_type": "builtin",
+                    "provider": "lookup",
+                    "tool": "echo",
+                    "tool_parameters": {},
+                }
                 rid = call["backwards_request_id"]
                 await send(
                     process,
@@ -66,6 +90,11 @@ async def _agent_responses(python: str, directory: Path) -> dict[str, list[dict]
                     session == "agent-config"
                 )
                 assert ("entity" in request) == (session == "agent-config")
+                if session == "agent-config" and python == sys.executable:
+                    history = request["history_prompt_messages"]
+                    assert history == request["prompt_messages"]
+                    assert history[0]["tool_calls"][0]["id"] == "call"
+                    assert history[0]["opaque_body"] == {"signature": "signed"}
                 assert request["prompt_messages"][1]["tool_call_id"] == "call"
                 assert (
                     request["prompt_messages"][1]["content"][1]["url"]
@@ -85,11 +114,24 @@ async def _agent_responses(python: str, directory: Path) -> dict[str, list[dict]
                     reply(session, callback_id),
                 )
             responses.update(await results(process, session))
+        completed = True
         return responses
     finally:
-        if process.returncode is None:
-            process.terminate()
-        await process.communicate()
+        if process.returncode is None and python == sys.executable:
+            assert process.stdin is not None
+            process.stdin.close()
+            try:
+                _, stderr = await asyncio.wait_for(process.communicate(), timeout=5)
+            except TimeoutError:
+                process.terminate()
+                _, stderr = await process.communicate()
+            if completed:
+                assert process.returncode == 0, stderr.decode()
+                assert stderr == b""
+        else:
+            if process.returncode is None:
+                process.terminate()
+            await process.communicate()
 
 
 _SELECTOR = {
@@ -143,7 +185,18 @@ def _requests() -> list[tuple[str, dict]]:
             "parameter_rules": [{"name": "limit", "use_template": "max_tokens"}],
         },
         "history_prompt_messages": [
-            {"role": "user", "content": "alpha"},
+            {
+                "role": "assistant",
+                "content": "alpha",
+                "opaque_body": {"signature": "signed"},
+                "tool_calls": [
+                    {
+                        "id": "call",
+                        "type": "function",
+                        "function": {"name": "echo", "arguments": "{}"},
+                    }
+                ],
+            },
             {
                 "role": "tool",
                 "tool_call_id": "call",
@@ -229,19 +282,35 @@ async def test_agent_strategy_protocol(tmp_path: Path) -> None:
                 "dify_plugin.entities.model.llm import LLMUsage as Usage",
             )
             .replace("Usage.empty()", "Usage.empty_usage()")
-            .replace("await self.recalc_llm_max_tokens", "self.recalc_llm_max_tokens")
             .replace(
-                "await self.session.model.llm.invoke", "self.session.model.llm.invoke"
+                "total.accumulate(usage)",
+                'self.increase_usage({"usage": total}, usage)',
+            )
+            .replace("await self.recalc_llm_max_tokens", "self.recalc_llm_max_tokens")
+            .replace("request = LLMInvocation(", "request = dict(")
+            .replace(
+                "await self.session.model.llm.complete(request)",
+                'self.session.model.llm.invoke(request["config"], '
+                'request["prompt_messages"], stream=False)',
+            )
+            .replace("request = ToolInvocation(", "request = dict(")
+            .replace(
+                "self.session.tool.stream(request)",
+                "closing(self.session.tool.invoke(**request))",
             )
             .replace(
-                "from dify_plugin_async import Tool, ToolInvokeMessage",
+                "dify_plugin_async.tool_invocations import ToolInvocation, "
+                "ToolProviderType",
+                "dify_plugin.entities.tool import ToolProviderType",
+            )
+            .replace(
+                "from dify_plugin_async import LLMInvocation, Tool, ToolInvokeMessage",
                 "from dify_plugin import Tool\n"
                 "from dify_plugin.entities.tool import ToolInvokeMessage",
             )
             .replace("aclosing", "closing")
             .replace("async with ", "with ")
             .replace("async for ", "for ")
-            .replace("await self.session.tool.", "self.session.tool.")
             .replace("async def _invoke", "def _invoke")
             .replace("AsyncGenerator", "Generator")
         )
@@ -331,7 +400,7 @@ async def test_agent_strategy_protocol(tmp_path: Path) -> None:
                             },
                         },
                         "params": {"limit": 22},
-                        "history": [["user", "alpha"], ["tool", "beta"]],
+                        "history": [["assistant", "alpha"], ["tool", "beta"]],
                         "tokens": [7, 14],
                         "meta": {"time_cost": 0, "error": "failed", "tool_config": {}},
                     }
@@ -357,3 +426,210 @@ async def test_agent_strategy_protocol(tmp_path: Path) -> None:
 
 def _stream(kind: str, message: dict, meta: dict | None = None) -> dict:
     return {"type": "stream", "data": {"type": kind, "message": message, "meta": meta}}
+
+
+@pytest.fixture
+def paid_usage() -> Usage:
+    usage = Usage.empty()
+    usage.prompt_tokens = 2
+    usage.completion_tokens = 1
+    usage.total_tokens = 3
+    usage.prompt_price = Decimal("0.02")
+    usage.completion_price = Decimal("0.03")
+    usage.total_price = Decimal("0.05")
+    usage.currency = "EUR"
+    return usage
+
+
+def test_usage_rejects_mixed_charges_before_changing_totals(paid_usage: Usage) -> None:
+    total = paid_usage.model_copy()
+    other = paid_usage.model_copy(update={"currency": "USD"})
+    for amount in (other.total_price, Decimal(0)):
+        other.total_price = amount
+        other.completion_price = amount - other.prompt_price
+        with pytest.raises(ValueError, match="currencies"):
+            total.accumulate(other)
+        assert total == paid_usage
+
+
+def test_usage_counts_free_calls_and_sums_charges_in_the_paid_currency(
+    paid_usage: Usage,
+) -> None:
+    free = Usage.empty()
+    free.prompt_tokens = free.total_tokens = 4
+    total = Usage.empty()
+    for usage in (free, paid_usage, paid_usage, free):
+        total.accumulate(usage)
+    assert total.currency == "EUR"
+    assert total.prompt_tokens == 12
+    assert total.completion_tokens == 2
+    assert total.total_tokens == 14
+    assert total.prompt_price == Decimal("0.04")
+    assert total.completion_price == Decimal("0.06")
+    assert total.total_price == Decimal("0.10")
+
+
+@pytest.mark.parametrize(
+    ("kind", "multiple", "schema"),
+    [
+        (
+            "select",
+            True,
+            {"type": "array", "items": {"type": "string", "enum": ["blue"]}},
+        ),
+        ("dynamic-select", True, {"type": "array", "items": {"type": "string"}}),
+        ("dynamic-select", False, {"type": "string"}),
+    ],
+)
+def test_selection_in_agent_and_tool_prompts(
+    kind: str, multiple: bool, schema: dict
+) -> None:
+    label = {"en_US": "Tags"}
+    parameter = {
+        "name": "tags",
+        "type": kind,
+        "required": True,
+        "multiple": multiple,
+        "default": ["blue"] if multiple else "blue",
+        "options": [{"value": "blue", "label": label}],
+    }
+    selector = ToolSelector.model_validate({
+        **_SELECTOR,
+        "tool_parameters": {"tags": {**parameter, "description": "Tags"}},
+    })
+    tool = ToolEntity.model_validate({
+        "identity": {"author": "a", "provider": "p", "name": "echo", "label": label},
+        "provider_type": "plugin",
+        "parameters": [
+            {
+                **parameter,
+                "label": label,
+                "human_description": None,
+                "form": "llm",
+                "llm_description": "Tags",
+            }
+        ],
+    })
+    assert tool.provider_type == "plugin"
+    prompt = selector.to_prompt_message()
+    expected = {"tags": {**schema, "description": "Tags"}}
+    assert prompt.parameters["properties"] == expected
+    prompt.parameters["properties"].clear()
+    AgentStrategy.update_prompt_message_tool(tool, prompt)
+    assert prompt.parameters["properties"] == expected
+    assert prompt.parameters["required"] == ["tags"]
+
+
+def test_workflow_tool_prompt_omits_files_and_exposes_checkbox_as_text() -> None:
+    label = {"en_US": "Report"}
+    field = {
+        "form": "llm",
+        "label": label,
+        "human_description": label,
+        "required": True,
+    }
+    tool = ToolEntity.model_validate({
+        "identity": {"author": "a", "provider": "p", "name": "report", "label": label},
+        "provider_type": "workflow",
+        "parameters": [
+            {**field, "name": "uploads", "type": "system-files"},
+            {
+                **field,
+                "name": "summary",
+                "type": "checkbox",
+                "llm_description": "Summarize",
+            },
+        ],
+    })
+    prompt = ToolSelector.model_validate(_SELECTOR).to_prompt_message()
+    AgentStrategy.update_prompt_message_tool(tool, prompt)
+    assert prompt.parameters == {
+        "type": "object",
+        "properties": {"summary": {"type": "string", "description": "Summarize"}},
+        "required": ["summary"],
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("properties", "rules", "expected"),
+    [
+        ({}, [], -1),
+        ({"context_size": 5}, [], None),
+        ({"context_size": 5}, [{"name": "limit", "use_template": "max_tokens"}], None),
+    ],
+)
+async def test_agent_preserves_token_limit_when_no_reduction_is_needed(
+    properties: dict, rules: list[dict], expected: int | None
+) -> None:
+    agent = EchoAgent(AgentRuntime("u"), action_session("s"))
+    model = ModelSchema.model_validate({
+        "model": "chat",
+        "model_type": "llm",
+        "model_properties": properties,
+        "parameter_rules": rules,
+    })
+    parameters = {"limit": 5}
+    assert await agent.recalc_llm_max_tokens(model, [], parameters) == expected
+    assert parameters == {"limit": 5}
+
+
+def test_agent_gpt2_token_count_chunks_long_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunk_sizes = []
+
+    def encode_ordinary(text: str) -> list[int]:
+        chunk_sizes.append(len(text))
+        return [0] * len(text)
+
+    monkeypatch.setattr(
+        tiktoken,
+        "get_encoding",
+        lambda _name: SimpleNamespace(encode_ordinary=encode_ordinary),
+    )
+    total = AgentStrategy._get_num_tokens_by_gpt2([
+        {"role": "user", "content": "a" * 150_000}
+    ])
+    assert total == 150_000
+    assert chunk_sizes == [100_000, 50_000]
+
+
+@pytest.mark.anyio
+async def test_agent_forwarded_blob_adapts_to_custom_frame_limit() -> None:
+    raw = (bytes(range(256)) * 80)[:20_000]
+
+    class ForwardBlob(AgentStrategy):
+        async def _invoke(
+            self, parameters: dict
+        ) -> AsyncGenerator[ToolInvokeMessage, None]:
+            del parameters
+            yield ToolInvokeMessage(
+                type="blob", message=raw, meta={"filename": "report.bin"}
+            )
+
+    agents = Agents()
+    agents.providers["p"] = {"s": ForwardBlob}
+    session = action_session("agent-blob", 4096)
+    frames = [
+        frame
+        async for frame in agents.dispatch(
+            session,
+            {
+                "action": "invoke_agent_strategy",
+                "user_id": "u",
+                "agent_strategy_provider": "p",
+                "agent_strategy": "s",
+                "agent_strategy_params": {},
+            },
+        )
+    ]
+    assert len(frames) > 2
+    assert frames[-1]["message"]["end"] is True
+    assert all(
+        len(encode_frame(session_message(session.session_id, "stream", frame))) <= 4096
+        for frame in frames
+    )
+    assert (
+        b"".join(base64.b64decode(frame["message"]["blob"]) for frame in frames) == raw
+    )

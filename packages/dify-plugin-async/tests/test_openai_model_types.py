@@ -4,20 +4,29 @@ import ssl
 import threading
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from dataclasses import replace
 from decimal import Decimal
 from email import policy
 from email.parser import BytesParser
 from io import BytesIO
 from pathlib import Path
-from typing import IO
 from unittest.mock import Mock
 
 import pytest
-import tiktoken
 import trustme
 
-from dify_plugin_async.errors import InvokeBadRequestError, InvokeError
-from dify_plugin_async.model_modal import EmbeddingInputType, RerankResult
+from dify_plugin_async import openai_model_types
+from dify_plugin_async.errors import (
+    InvokeBadRequestError,
+    InvokeError,
+    InvokeServerUnavailableError,
+)
+from dify_plugin_async.model_modal import (
+    EmbeddingInputType,
+    RerankRequest,
+    RerankResult,
+    SpeechRequest,
+)
 from dify_plugin_async.openai_compatible import CredentialsValidateFailedError
 from dify_plugin_async.openai_model_types import (
     OpenAICompatibleEmbedding,
@@ -26,22 +35,10 @@ from dify_plugin_async.openai_model_types import (
     OpenAICompatibleTTS,
 )
 
-from .test_http_calls import respond, vendor
 from .tls import server
+from .vendor import respond, vendor
 
-pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("_isolated_http_env")]
-
-
-@pytest.fixture
-def offline_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
-    marker = "<|endoftext|>"
-    encoding = tiktoken.Encoding(
-        "test-bytes",
-        pat_str="(?s:.+)",
-        mergeable_ranks={bytes([n]): n for n in range(256)},
-        special_tokens={marker: 256},
-    )
-    monkeypatch.setattr(tiktoken, "get_encoding", lambda _: encoding)
+pytestmark = pytest.mark.anyio
 
 
 async def test_provider_reads_outlive_the_serverless_idle_timeout(
@@ -82,6 +79,7 @@ async def test_provider_reads_outlive_the_serverless_idle_timeout(
             voice="voice",
             tenant_id="tenant",
         )
+        assert isinstance(stream, AsyncGenerator)
         async with aclosing(stream) as audio:
             assert [chunk async for chunk in audio] == [b"audio"]
 
@@ -165,6 +163,8 @@ async def test_embedding_https_batches_preserve_order_and_usage(
 @pytest.mark.parametrize(
     ("invalid", "message"),
     [
+        ([None, {"embedding": [2]}], "entries must be objects"),
+        ([{"embedding": []}, {"embedding": [2]}], "nonempty arrays"),
         ([{"index": 0, "embedding": [1]}, {"index": 0, "embedding": [2]}], "indices"),
         (
             [{"index": True, "embedding": [1]}, {"index": 0, "embedding": [2]}],
@@ -214,6 +214,34 @@ async def test_embedding_rejects_invalid_batch_before_the_next_request(
     assert received == [["a", "b"], ["c", "d"]]
 
 
+@pytest.mark.parametrize("field", ["context_size", "max_chunks"])
+async def test_embedding_rejects_zero_limits_before_contacting_the_provider(
+    field: str,
+) -> None:
+    model = OpenAICompatibleEmbedding.from_declarations({
+        "embed": {
+            "model": "embed",
+            "model_type": "text-embedding",
+            "model_properties": {field: 0},
+        }
+    })
+    credentials = {"endpoint_url": "http://127.0.0.1:1"}
+    with pytest.raises(CredentialsValidateFailedError, match=field):
+        await model.validate_credentials("embed", credentials)
+    with pytest.raises(InvokeError, match=field):
+        await model.invoke(model="embed", credentials=credentials, texts=["hello"])
+
+
+async def test_custom_embedding_validates_context_size_in_its_schema() -> None:
+    model = OpenAICompatibleEmbedding()
+    schema = await model.get_customizable_model_schema(
+        "embed", {"context_size": "8192"}
+    )
+    assert schema.model_properties == {"context_size": 8192, "max_chunks": 1}
+    with pytest.raises(CredentialsValidateFailedError, match="context_size"):
+        await model.validate_credentials("embed", {"context_size": "eight"})
+
+
 async def test_encoded_rerank_and_credential_response() -> None:
     requests = []
 
@@ -224,6 +252,10 @@ async def test_encoded_rerank_and_credential_response() -> None:
         requests.append((path, request))
         if path.endswith("/embeddings"):
             reply = {"model": "名"}
+        elif "empty" in path:
+            reply = {"results": []}
+        elif "wrong-index" in path:
+            reply = {"results": [{"index": -1, "relevance_score": 0.8}]}
         elif "invalid" in path:
             reply = {"invalid": "results"}
         else:
@@ -261,9 +293,27 @@ async def test_encoded_rerank_and_credential_response() -> None:
             (2, "译本", 1),
             (1, "été", 0.5),
         ]
+        best = await rerank.invoke(
+            model="m", credentials=credentials, query="phrase", docs=docs, top_n=1
+        )
+        assert [(d.index, d.score) for d in best.docs] == [(2, 1)]
         assert (
             await rerank.invoke(model="m", credentials=credentials, query="", docs=[])
         ).docs == []
+        no_matches = await rerank.invoke(
+            model="m",
+            credentials={"endpoint_url": endpoint + "/empty"},
+            query="q",
+            docs=docs,
+        )
+        assert no_matches.docs == []
+        with pytest.raises(InvokeError, match="index must refer to an input document"):
+            await rerank.invoke(
+                model="m",
+                credentials={"endpoint_url": endpoint + "/wrong-index"},
+                query="q",
+                docs=docs,
+            )
         with pytest.raises(CredentialsValidateFailedError) as error:
             await rerank.validate_credentials(
                 "m", {"endpoint_url": endpoint + "/invalid"}
@@ -282,7 +332,8 @@ async def test_encoded_rerank_and_credential_response() -> None:
             },
         ),
     ]
-    assert len(requests) == 3
+    assert requests[2][1]["top_n"] == 1
+    assert len(requests) == 6
 
 
 @pytest.mark.parametrize(
@@ -645,16 +696,17 @@ async def test_chunked_audio_releases_upstream_after_the_first_packet(
 
 
 @pytest.mark.usefixtures("offline_tokens")
-async def test_vendor_failure_keeps_public_error_types() -> None:
+@pytest.mark.parametrize(
+    ("content_type", "encoding"),
+    [("text/plain", "latin-1"), ("application/octet-stream", "utf-8")],
+)
+async def test_vendor_failure_keeps_public_error_types(
+    content_type: str, encoding: str
+) -> None:
     async def upstream(
         _path: str, _headers: dict, _body: bytes, writer: asyncio.StreamWriter
     ) -> None:
-        await respond(
-            writer,
-            "clé refusée".encode("latin-1"),
-            "text/plain",
-            status=401,
-        )
+        await respond(writer, "clé refusée".encode(encoding), content_type, status=401)
 
     async with vendor(upstream) as endpoint:
         credentials = {"endpoint_url": endpoint}
@@ -662,6 +714,31 @@ async def test_vendor_failure_keeps_public_error_types() -> None:
             await OpenAICompatibleEmbedding().invoke(
                 model="m", credentials=credentials, texts=["a"]
             )
+        with pytest.raises(InvokeServerUnavailableError, match="HTTP 401"):
+            await OpenAICompatibleRerank().invoke(
+                model="m", credentials=credentials, query="q", docs=["doc"]
+            )
+        with (
+            BytesIO(b"audio") as source,
+            pytest.raises(InvokeBadRequestError, match="clé refusée"),
+        ):
+            await OpenAICompatibleSpeech2Text().invoke(
+                model="m", credentials=credentials, file=source
+            )
+        stream = OpenAICompatibleTTS().invoke(
+            model="m",
+            credentials=credentials,
+            content_text="hello",
+            voice="v",
+            tenant_id="t",
+        )
+        assert isinstance(stream, AsyncGenerator)
+        async with aclosing(stream):
+            with pytest.raises(InvokeBadRequestError, match="clé refusée"):
+                await anext(stream)
+        with pytest.raises(CredentialsValidateFailedError) as embed_error:
+            await OpenAICompatibleEmbedding().validate_credentials("m", credentials)
+        assert embed_error.value.__cause__ is None
         with pytest.raises(CredentialsValidateFailedError) as error:
             await OpenAICompatibleTTS().validate_credentials("m", credentials)
         assert str(error.value) == "clé refusée"
@@ -718,25 +795,10 @@ async def test_rerank_subclass_wraps_vendor_calls_and_credential_checks() -> Non
     seen = []
 
     class DomainRerank(OpenAICompatibleRerank):
-        async def _invoke(
-            self,
-            model: str,
-            credentials: dict,
-            query: str,
-            docs: list[str],
-            score_threshold: float | None = None,
-            top_n: int | None = None,
-            user: str | None = None,
-        ) -> RerankResult:
-            seen.append(user)
+        async def _invoke(self, request: RerankRequest) -> RerankResult:
+            seen.append(request.user_id)
             return await super()._invoke(
-                model,
-                credentials,
-                "domain: " + query,
-                docs,
-                score_threshold,
-                top_n,
-                user,
+                replace(request, query="domain: " + request.query)
             )
 
     queries = []
@@ -779,15 +841,9 @@ async def test_stt_validation_closes_the_sample_supplied_by_the_subclass(
         def _get_demo_file_path(self) -> str:
             return str(sample)
 
-        async def _invoke(
-            self,
-            model: str,
-            credentials: dict,
-            file: IO[bytes],
-            user: str | None = None,
-        ) -> str:
-            opened.append(file)
-            return await super()._invoke(model, credentials, file, user)
+        async def _invoke(self, request: SpeechRequest) -> str:
+            opened.append(request.file)
+            return await super()._invoke(request)
 
     async def reject(
         _path: str, _headers: dict, body: bytes, writer: asyncio.StreamWriter
@@ -800,3 +856,105 @@ async def test_stt_validation_closes_the_sample_supplied_by_the_subclass(
         with pytest.raises(CredentialsValidateFailedError, match="invalid credential"):
             await Speech().validate_credentials("m", {"endpoint_url": endpoint})
     assert opened[0].closed
+
+
+@pytest.mark.usefixtures("offline_tokens")
+async def test_multi_request_embedding_and_tts_reuse_one_client_and_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connections = 0
+    requests = 0
+
+    async def keepalive(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal connections, requests
+        connections += 1
+        try:
+            while True:
+                try:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                except (asyncio.IncompleteReadError, ConnectionError):
+                    break
+                lines = head.splitlines()
+                assert not any(
+                    line.lower().startswith(b"cookie:") for line in lines[1:]
+                )
+                path = lines[0].split()[1].decode("ascii")
+                size = next(
+                    (
+                        int(line.partition(b":")[2].strip())
+                        for line in lines[1:]
+                        if line.lower().startswith(b"content-length:")
+                    ),
+                    0,
+                )
+                if size:
+                    await reader.readexactly(size)
+                requests += 1
+                if path.endswith("/embeddings"):
+                    body = json.dumps({
+                        "data": [{"index": 0, "embedding": [1.0]}],
+                        "usage": {"total_tokens": 1},
+                    }).encode()
+                    media = b"application/json"
+                else:
+                    body = b"audio"
+                    media = b"audio/mpeg"
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: " + media + b"\r\n"
+                    b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+                    b"Set-Cookie: sticky=1; Path=/\r\n"
+                    b"Connection: keep-alive\r\n\r\n" + body
+                )
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    loop = asyncio.get_running_loop()
+    async with server(keepalive) as port:
+        endpoint = f"http://127.0.0.1:{port}"
+        model = OpenAICompatibleEmbedding.from_declarations({
+            "m": {
+                "model": "m",
+                "model_type": "text-embedding",
+                "model_properties": {"context_size": 32, "max_chunks": 1},
+            }
+        })
+        result = await model.invoke(
+            model="m", credentials={"endpoint_url": endpoint}, texts=["a", "b", "c"]
+        )
+        assert len(result.embeddings) == 3
+        assert (connections, requests) == (1, 3)
+
+        connections = 0
+        requests = 0
+        submit = Mock(wraps=loop.run_in_executor)
+        monkeypatch.setattr(loop, "run_in_executor", submit)
+        stream = OpenAICompatibleTTS().invoke(
+            model="m",
+            credentials={"endpoint_url": endpoint, "word_limit": 4},
+            content_text="One.Two.Six.",
+            voice="v",
+            tenant_id="t",
+        )
+        assert isinstance(stream, AsyncGenerator)
+        async with aclosing(stream):
+            assert [part async for part in stream] == [b"audio"] * 3
+        assert (connections, requests) == (1, 3)
+        assert submit.call_count == 1
+
+
+def test_service_urls_accept_null_and_reject_nontext_endpoints() -> None:
+    assert (
+        openai_model_types._service_url("audio/transcriptions", {"endpoint_url": None})
+        == "https://api.openai.com/v1/audio/transcriptions"
+    )
+    assert (
+        openai_model_types.endpoint_url("embeddings", {"endpoint_url": None})
+        == "/embeddings"
+    )
+    with pytest.raises(TypeError, match="endpoint_url must be a string"):
+        openai_model_types.endpoint_url("embeddings", {"endpoint_url": 123})

@@ -1,16 +1,17 @@
 import asyncio
-from collections.abc import AsyncGenerator, Sized
-from typing import Literal, cast
-
-from pydantic import JsonValue
+from collections.abc import AsyncGenerator, Sequence, Sized
+from typing import cast
 
 from dify_plugin_async.messages import AssistantMessage, PromptMessage
 from dify_plugin_async.model import (
+    CheckPollingRequest,
     LargeLanguageModel,
     LLMPollingResult,
     LLMPollingStatus,
+    LLMRequest,
     LLMResult,
     LLMResultChunk,
+    StartPollingRequest,
 )
 from dify_plugin_async.tool_schema import PromptMessageTool
 
@@ -23,21 +24,13 @@ class EchoLLM(LargeLanguageModel):
             raise ValueError(msg)
 
     async def _invoke(
-        self,
-        model: str,
-        credentials: dict,
-        prompt_messages: list[PromptMessage],
-        model_parameters: dict,
-        tools: list[PromptMessageTool] | None = None,
-        stop: list[str] | None = None,
-        stream: bool = True,
-        user: str | None = None,
+        self, request: LLMRequest
     ) -> LLMResult | AsyncGenerator[LLMResultChunk, None]:
-        del credentials, model_parameters, tools, stop, user
         result = LLMResult(
-            model=model, message=AssistantMessage(content=prompt_messages[0].content)
+            model=request.model,
+            message=AssistantMessage(content=request.prompt_messages[0].content),
         )
-        if not stream:
+        if not request.stream:
             return result
 
         async def chunks() -> AsyncGenerator[LLMResultChunk, None]:
@@ -50,49 +43,30 @@ class EchoLLM(LargeLanguageModel):
         self,
         model: str,
         credentials: dict,
-        prompt_messages: list[PromptMessage],
-        tools: list[PromptMessageTool] | None,
+        prompt_messages: Sequence[PromptMessage],
+        tools: Sequence[PromptMessageTool] | None,
     ) -> int:
         del model, credentials, tools
         return sum(len(cast("Sized", message.content)) for message in prompt_messages)
 
-    async def _start_polling(
-        self,
-        model: str,
-        credentials: dict,
-        prompt_messages: list[PromptMessage],
-        model_parameters: dict,
-        tools: list[PromptMessageTool] | None = None,
-        stop: list[str] | None = None,
-        stream: Literal[False] = False,
-        user: str | None = None,
-        json_schema: dict[str, JsonValue] | None = None,
-    ) -> LLMPollingResult:
-        del credentials, model_parameters, tools, stop, stream, user
+    async def _start_polling(self, request: StartPollingRequest) -> LLMPollingResult:
         return LLMPollingResult(
             status=LLMPollingStatus.RUNNING,
             plugin_state={
-                "model": model,
-                "content": prompt_messages[0].content,
-                "json_schema": json_schema,
+                "model": request.model,
+                "content": request.prompt_messages[0].content,
+                "json_schema": request.json_schema,
             },
             next_check_after_seconds=1,
         )
 
-    async def _check_polling(
-        self,
-        model: str,
-        credentials: dict,
-        plugin_state: dict[str, JsonValue],
-        user: str | None = None,
-    ) -> LLMPollingResult:
-        del credentials, user
+    async def _check_polling(self, request: CheckPollingRequest) -> LLMPollingResult:
         return LLMPollingResult(
             status=LLMPollingStatus.SUCCEEDED,
             result=LLMResult(
-                model=model,
+                model=request.model,
                 message=AssistantMessage.model_validate({
-                    "content": plugin_state["content"]
+                    "content": request.plugin_state["content"]
                 }),
             ),
         )

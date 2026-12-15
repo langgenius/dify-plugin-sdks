@@ -1,9 +1,11 @@
 import asyncio
+import io
 import json
 from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
 from typing import BinaryIO
 
 from werkzeug import Request, Response
+from werkzeug.wsgi import FileWrapper
 
 from dify_plugin_async import Endpoint
 
@@ -44,6 +46,18 @@ class Events(Endpoint):
             )
 
         mode = values["mode"]
+        if mode in {"file", "bighead"}:
+            if mode == "file":
+                size = int(settings["size"])
+                data = (bytes(range(256)) * (size // 256 + 1))[:size]
+                body_obj: object = FileWrapper(io.BytesIO(data), buffer_size=512)
+                headers = None
+            else:
+                body_obj = b"ignored"
+                headers = {"X-Large": "h" * int(settings["header_size"])}
+            return Response(
+                body_obj, headers=headers, content_type="application/octet-stream"
+            )
         if mode == "batch":
 
             class Batch:
@@ -59,8 +73,12 @@ class Events(Endpoint):
             response.call_on_close(lambda: closed.append("response"))
             return response
 
-        async def pieces() -> AsyncGenerator[str | memoryview, None]:
+        async def pieces() -> AsyncGenerator[str | bytes | memoryview, None]:
             try:
+                if mode == "chunks":
+                    for piece in settings["chunks"]:
+                        yield bytes.fromhex(piece)
+                    return
                 yield "hé"
                 if mode == "wait":
                     await asyncio.Event().wait()

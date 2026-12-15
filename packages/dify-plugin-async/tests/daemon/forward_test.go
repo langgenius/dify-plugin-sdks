@@ -37,6 +37,8 @@ func TestAsyncSDKForwardActions(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(directory, "forward.json"))
 	require.NoError(t, err)
 	type actionCase struct {
+		CaseID    string            `json:"case_id"`
+		Invalid   map[string]any    `json:"invalid_request"`
 		Request   map[string]any    `json:"request"`
 		Output    []json.RawMessage `json:"output"`
 		ErrorType string            `json:"error_type"`
@@ -45,15 +47,31 @@ func TestAsyncSDKForwardActions(t *testing.T) {
 	var groups map[string][]actionCase
 	decodeForwardJSON(t, data, &groups)
 	require.Len(t, groups, 8)
-	workingDirectory := t.TempDir()
 	seen := map[string]bool{}
+	routes := map[[2]string]bool{}
+	for _, cases := range groups {
+		for i := range cases {
+			c := &cases[i]
+			kind, action := c.Request["type"].(string), c.Request["action"].(string)
+			routes[[2]string{kind, action}] = true
+			// Older archives contain one case per route.
+			if c.CaseID == "" {
+				c.CaseID = kind + "." + action
+			}
+			if c.Invalid == nil {
+				c.Invalid = map[string]any{"type": kind, "action": action, "user_id": c.Request["user_id"]}
+			}
+			require.Equal(t, kind, c.Invalid["type"])
+			require.Equal(t, action, c.Invalid["action"])
+			require.NotEmpty(t, c.Missing)
+			require.False(t, seen[c.CaseID], "duplicate case ID %s", c.CaseID)
+			seen[c.CaseID] = true
+		}
+	}
+	require.Len(t, routes, 38)
+	workingDirectory := t.TempDir()
 	requiredField := regexp.MustCompile(`(?m)^([^\s]+)\n  Field required `)
 	for group, cases := range groups {
-		for _, c := range cases {
-			action := c.Request["action"].(string)
-			require.False(t, seen[action], "duplicate action %s", action)
-			seen[action] = true
-		}
 		t.Run(group, func(t *testing.T) {
 			archive, err := os.ReadFile(filepath.Join(directory, group+".difypkg"))
 			require.NoError(t, err)
@@ -81,14 +99,11 @@ func TestAsyncSDKForwardActions(t *testing.T) {
 			startPlugin(t, runtime)
 			var sessions []stdioSession
 			for _, c := range cases {
-				action := c.Request["action"].(string)
-				bad := listen(t, runtime, action+"-invalid")
-				s := listen(t, runtime, action)
-				t.Run(action, func(t *testing.T) {
+				bad := listen(t, runtime, "invalid-"+c.CaseID)
+				s := listen(t, runtime, "valid-"+c.CaseID)
+				t.Run(c.CaseID, func(t *testing.T) {
 					bad.t, s.t = t, t
-					bad.send("request", map[string]any{
-						"type": c.Request["type"], "action": action, "user_id": c.Request["user_id"],
-					})
+					bad.send("request", c.Invalid)
 					var problem plugin_entities.ErrorResponse
 					bad.receive("error", &problem)
 					require.Equal(t, c.ErrorType, problem.ErrorType)
@@ -132,5 +147,4 @@ func TestAsyncSDKForwardActions(t *testing.T) {
 			}
 		})
 	}
-	require.Len(t, seen, 38)
 }

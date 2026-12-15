@@ -1,19 +1,20 @@
 import hashlib
 import re
 import uuid
-from abc import abstractmethod
-from collections.abc import AsyncGenerator, Awaitable, Sequence
-from contextlib import aclosing
+from collections.abc import AsyncGenerator, Awaitable, Iterator, Sequence
+from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum, StrEnum
-from inspect import isawaitable
 from pathlib import Path
-from typing import IO, ClassVar
+from typing import IO, Any, final
 
-from pydantic import BaseModel
+import tiktoken
+from pydantic import BaseModel, ConfigDict
 
-from .model import AIModel
-from .model_schema import ModelType
+from . import workers
+from .model import AIModel, stream_model_errors
+from .model_schema import ModelPropertyKey, ModelType
+from .usage import count_text_tokens
 
 
 class EmbeddingInputType(Enum):
@@ -27,8 +28,75 @@ class MultiModalContentType(StrEnum):
 
 
 class MultiModalContent(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
     content: str
     content_type: MultiModalContentType
+
+
+@dataclass(slots=True, repr=False)
+class EmbeddingRequest:
+    model: str
+    credentials: dict[str, Any]
+    texts: list[str]
+    user_id: str | None = None
+    input_type: EmbeddingInputType = EmbeddingInputType.DOCUMENT
+
+
+@dataclass(slots=True, repr=False)
+class MultimodalEmbeddingRequest:
+    model: str
+    credentials: dict[str, Any]
+    documents: list[MultiModalContent]
+    user_id: str | None = None
+    input_type: EmbeddingInputType = EmbeddingInputType.DOCUMENT
+
+
+@dataclass(slots=True, repr=False)
+class RerankRequest:
+    model: str
+    credentials: dict[str, Any]
+    query: str
+    docs: list[str]
+    score_threshold: float | None = None
+    top_n: int | None = None
+    user_id: str | None = None
+
+
+@dataclass(slots=True, repr=False)
+class MultimodalRerankRequest:
+    model: str
+    credentials: dict[str, Any]
+    query: MultiModalContent
+    docs: Sequence[MultiModalContent]
+    score_threshold: float | None = None
+    top_n: int | None = None
+    user_id: str | None = None
+
+
+@dataclass(slots=True, repr=False)
+class TTSRequest:
+    model: str
+    tenant_id: str
+    credentials: dict[str, Any]
+    content_text: str
+    voice: str
+    user_id: str | None = None
+
+
+@dataclass(slots=True, repr=False)
+class SpeechRequest:
+    model: str
+    credentials: dict[str, Any]
+    file: IO[bytes]
+    user_id: str | None = None
+
+
+@dataclass(slots=True, repr=False)
+class ModerationRequest:
+    model: str
+    credentials: dict[str, Any]
+    text: str
+    user_id: str | None = None
 
 
 class EmbeddingUsage(BaseModel):
@@ -42,6 +110,7 @@ class EmbeddingUsage(BaseModel):
 
 
 class TextEmbeddingResult(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
     model: str
     embeddings: list[list[float]]
     usage: EmbeddingUsage
@@ -52,59 +121,53 @@ class MultiModalEmbeddingResult(TextEmbeddingResult):
 
 
 class TextEmbeddingModel(AIModel):
-    model_type: ClassVar[ModelType] = ModelType.TEXT_EMBEDDING
+    model_type = ModelType.TEXT_EMBEDDING
 
-    async def _get_context_size(self, model: str, credentials: dict) -> int:
+    async def _get_context_size(self, model: str, credentials: dict[str, Any]) -> int:
         properties = await self._model_properties(model, credentials)
-        return properties.get("context_size", 1000)
+        return properties.get(ModelPropertyKey.CONTEXT_SIZE, 1000)
 
-    async def _get_max_chunks(self, model: str, credentials: dict) -> int:
+    async def _get_max_chunks(self, model: str, credentials: dict[str, Any]) -> int:
         properties = await self._model_properties(model, credentials)
-        return properties.get("max_chunks", 1)
+        return properties.get(ModelPropertyKey.MAX_CHUNKS, 1)
 
+    @final
     async def invoke(
         self,
         *,
         model: str,
-        credentials: dict,
+        credentials: dict[str, Any],
         texts: list[str],
         input_type: EmbeddingInputType = EmbeddingInputType.DOCUMENT,
         user_id: str | None = None,
     ) -> TextEmbeddingResult:
         with self.invoke_errors():
-            return await self._invoke(model, credentials, texts, user_id, input_type)
+            return await self._invoke(
+                EmbeddingRequest(model, credentials, texts, user_id, input_type)
+            )
 
-    async def _invoke(
-        self,
-        model: str,
-        credentials: dict,
-        texts: list[str],
-        user: str | None = None,
-        input_type: EmbeddingInputType = EmbeddingInputType.DOCUMENT,
-    ) -> TextEmbeddingResult:
+    async def _invoke(self, request: EmbeddingRequest) -> TextEmbeddingResult:
         raise NotImplementedError
 
+    @final
     async def invoke_multimodal(
         self,
         *,
         model: str,
-        credentials: dict,
+        credentials: dict[str, Any],
         documents: list[MultiModalContent],
         input_type: EmbeddingInputType = EmbeddingInputType.DOCUMENT,
         user_id: str | None = None,
     ) -> MultiModalEmbeddingResult:
         with self.invoke_errors(multimodal=True):
             return await self._invoke_multimodal(
-                model, credentials, documents, user_id, input_type
+                MultimodalEmbeddingRequest(
+                    model, credentials, documents, user_id, input_type
+                )
             )
 
     async def _invoke_multimodal(
-        self,
-        model: str,
-        credentials: dict,
-        documents: list[MultiModalContent],
-        user: str | None = None,
-        input_type: EmbeddingInputType = EmbeddingInputType.DOCUMENT,
+        self, request: MultimodalEmbeddingRequest
     ) -> MultiModalEmbeddingResult:
         msg = (
             f"{type(self).__name__} does not implement `_invoke_multimodal`. "
@@ -112,10 +175,20 @@ class TextEmbeddingModel(AIModel):
         )
         raise NotImplementedError(msg)
 
-    @abstractmethod
     async def get_num_tokens(
-        self, model: str, credentials: dict, texts: list[str]
-    ) -> list[int]: ...
+        self, model: str, credentials: dict[str, Any], texts: list[str]
+    ) -> list[int]:
+        del model, credentials
+        if not texts:
+            return []
+        if not self._uses_default_gpt2_tokens():
+            return [await self._get_num_tokens_by_gpt2(text) for text in texts]
+
+        def count_all() -> list[int]:
+            encoding = tiktoken.get_encoding("gpt2")
+            return [count_text_tokens(text, encoding=encoding) for text in texts]
+
+        return await workers.run_blocking(count_all)
 
 
 class RerankDocument(BaseModel):
@@ -125,6 +198,7 @@ class RerankDocument(BaseModel):
 
 
 class RerankResult(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
     model: str
     docs: list[RerankDocument]
 
@@ -134,13 +208,14 @@ class MultiModalRerankResult(RerankResult):
 
 
 class RerankModel(AIModel):
-    model_type: ClassVar[ModelType] = ModelType.RERANK
+    model_type = ModelType.RERANK
 
+    @final
     async def invoke(
         self,
         *,
         model: str,
-        credentials: dict,
+        credentials: dict[str, Any],
         query: str,
         docs: list[str],
         score_threshold: float | None = None,
@@ -149,46 +224,35 @@ class RerankModel(AIModel):
     ) -> RerankResult:
         with self.invoke_errors():
             return await self._invoke(
-                model, credentials, query, docs, score_threshold, top_n, user_id
+                RerankRequest(
+                    model, credentials, query, docs, score_threshold, top_n, user_id
+                )
             )
 
-    async def _invoke(
-        self,
-        model: str,
-        credentials: dict,
-        query: str,
-        docs: list[str],
-        score_threshold: float | None = None,
-        top_n: int | None = None,
-        user: str | None = None,
-    ) -> RerankResult:
+    async def _invoke(self, request: RerankRequest) -> RerankResult:
         raise NotImplementedError
 
+    @final
     async def invoke_multimodal(
         self,
         *,
         model: str,
-        credentials: dict,
+        credentials: dict[str, Any],
         query: MultiModalContent,
-        docs: list[MultiModalContent],
+        docs: Sequence[MultiModalContent],
         score_threshold: float | None = None,
         top_n: int | None = None,
         user_id: str | None = None,
     ) -> MultiModalRerankResult:
         with self.invoke_errors(multimodal=True):
             return await self._invoke_multimodal(
-                model, credentials, query, docs, score_threshold, top_n, user_id
+                MultimodalRerankRequest(
+                    model, credentials, query, docs, score_threshold, top_n, user_id
+                )
             )
 
     async def _invoke_multimodal(
-        self,
-        model: str,
-        credentials: dict,
-        query: MultiModalContent,
-        docs: Sequence[MultiModalContent],
-        score_threshold: float | None = None,
-        top_n: int | None = None,
-        user: str | None = None,
+        self, request: MultimodalRerankRequest
     ) -> MultiModalRerankResult:
         msg = (
             f"{type(self).__name__} does not implement `_invoke_multimodal`. "
@@ -209,33 +273,44 @@ _AUDIO_MIME_TYPES = {
 
 
 class TTSModel(AIModel):
-    model_type: ClassVar[ModelType] = ModelType.TTS
+    model_type = ModelType.TTS
 
     async def _get_model_default_voice(
-        self, model: str, credentials: dict
+        self, model: str, credentials: dict[str, Any]
     ) -> object | None:
-        return (await self._model_properties(model, credentials)).get("default_voice")
+        return (await self._model_properties(model, credentials)).get(
+            ModelPropertyKey.DEFAULT_VOICE
+        )
 
-    async def _get_model_word_limit(self, model: str, credentials: dict) -> int | None:
-        return (await self._model_properties(model, credentials)).get("word_limit")
+    async def _get_model_word_limit(
+        self, model: str, credentials: dict[str, Any]
+    ) -> int | None:
+        return (await self._model_properties(model, credentials)).get(
+            ModelPropertyKey.WORD_LIMIT
+        )
 
-    async def _get_model_audio_type(self, model: str, credentials: dict) -> str | None:
-        return (await self._model_properties(model, credentials)).get("audio_type")
+    async def _get_model_audio_type(
+        self, model: str, credentials: dict[str, Any]
+    ) -> str | None:
+        return (await self._model_properties(model, credentials)).get(
+            ModelPropertyKey.AUDIO_TYPE
+        )
 
     async def _get_model_workers_limit(
-        self, model: str, credentials: dict
+        self, model: str, credentials: dict[str, Any]
     ) -> int | None:
-        return (await self._model_properties(model, credentials)).get("max_workers")
+        return (await self._model_properties(model, credentials)).get(
+            ModelPropertyKey.MAX_WORKERS
+        )
 
     @staticmethod
     def _split_text_into_sentences(
         org_text: str, max_length: int = 2000, pattern: str = r"[。.!?]"
-    ) -> list[str]:
+    ) -> Iterator[str]:
         if max_length <= 0:
             msg = "max_length must be greater than 0"
             raise ValueError(msg)
         punctuation = re.compile(pattern)
-        parts = []
         start = 0
         while start < len(org_text):
             end = min(start + max_length, len(org_text))
@@ -244,9 +319,8 @@ class TTSModel(AIModel):
                     m.end() for m in punctuation.finditer(org_text, start, end)
                 )
                 end = max((p for p in boundaries if p > start), default=end)
-            parts.append(org_text[start:end])
+            yield org_text[start:end]
             start = end
-        return parts
 
     @staticmethod
     def _get_file_name(file_content: str) -> str:
@@ -255,98 +329,88 @@ class TTSModel(AIModel):
             uuid.uuid5(namespace, hashlib.sha256(file_content.encode()).hexdigest())
         )
 
+    @final
     def invoke(
         self,
         *,
         model: str,
-        credentials: dict,
+        credentials: dict[str, Any],
         content_text: str,
         voice: str,
         tenant_id: str,
         user_id: str | None = None,
-    ) -> AsyncGenerator[AudioChunk, None] | Awaitable[AudioChunk]:
-        async def stream() -> AsyncGenerator[AudioChunk, None]:
-            with self.invoke_errors():
-                audio = self._invoke(
-                    model=model,
-                    tenant_id=tenant_id,
-                    credentials=credentials,
-                    user=user_id,
-                    content_text=content_text,
-                    voice=voice,
-                )
-                if isawaitable(audio):
-                    yield await audio
-                else:
-                    async with aclosing(audio) as chunks:
-                        async for chunk in chunks:
-                            yield chunk
-
-        return stream()
+    ) -> AsyncGenerator[AudioChunk, None]:
+        request = TTSRequest(
+            model, tenant_id, credentials, content_text, voice, user_id
+        )
+        return stream_model_errors(
+            self,
+            lambda: self._invoke(request),
+            state=self._active_invocation(),
+        )
 
     def _invoke(
-        self,
-        model: str,
-        tenant_id: str,
-        credentials: dict,
-        content_text: str,
-        voice: str,
-        user: str | None = None,
+        self, request: TTSRequest
     ) -> AsyncGenerator[AudioChunk, None] | Awaitable[AudioChunk]:
         raise NotImplementedError
 
     async def get_tts_model_mime_type(
-        self, model: str, credentials: dict
+        self, model: str, credentials: dict[str, Any]
     ) -> str | None:
         audio_type = await self._get_model_audio_type(model, credentials)
         return _AUDIO_MIME_TYPES.get(audio_type) if audio_type else None
 
     async def get_tts_model_voices(
-        self, model: str, credentials: dict, language: str | None = None
-    ) -> list[dict] | None:
+        self, model: str, credentials: dict[str, Any], language: str | None = None
+    ) -> list[dict[str, str]] | None:
         properties = await self._model_properties(model, credentials)
-        if "voices" not in properties:
+        if ModelPropertyKey.VOICES not in properties:
             return None
         return [
             {"name": voice["name"], "value": voice["mode"]}
-            for voice in properties["voices"]
-            if not language or language in voice.get("language")
+            for voice in properties[ModelPropertyKey.VOICES]
+            if not language or language in (voice.get("language") or ())
         ]
 
 
 class Speech2TextModel(AIModel):
-    model_type: ClassVar[ModelType] = ModelType.SPEECH2TEXT
+    model_type = ModelType.SPEECH2TEXT
 
     def _get_demo_file_path(self) -> str:
         return str(Path(__file__).with_name("audio.mp3"))
 
+    @final
     async def invoke(
         self,
         *,
         model: str,
-        credentials: dict,
+        credentials: dict[str, Any],
         file: IO[bytes],
         user_id: str | None = None,
     ) -> str:
         with self.invoke_errors():
-            return await self._invoke(model, credentials, file, user_id)
+            return await self._invoke(SpeechRequest(model, credentials, file, user_id))
 
-    async def _invoke(
-        self, model: str, credentials: dict, file: IO[bytes], user: str | None = None
-    ) -> str:
+    async def _invoke(self, request: SpeechRequest) -> str:
         raise NotImplementedError
 
 
 class ModerationModel(AIModel):
-    model_type: ClassVar[ModelType] = ModelType.MODERATION
+    model_type = ModelType.MODERATION
 
+    @final
     async def invoke(
-        self, *, model: str, credentials: dict, text: str, user_id: str | None = None
+        self,
+        *,
+        model: str,
+        credentials: dict[str, Any],
+        text: str,
+        user_id: str | None = None,
     ) -> bool:
         with self.invoke_errors():
-            return await self._invoke(model, credentials, text, user_id)
+            return await self._invoke(
+                ModerationRequest(model, credentials, text, user_id)
+            )
 
-    async def _invoke(
-        self, model: str, credentials: dict, text: str, user: str | None = None
-    ) -> bool:
+    async def _invoke(self, request: ModerationRequest) -> bool:
         raise NotImplementedError

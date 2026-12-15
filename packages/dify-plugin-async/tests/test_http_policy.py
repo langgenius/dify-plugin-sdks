@@ -3,6 +3,7 @@ import base64
 import os
 import ssl
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx2
 import pytest
@@ -11,11 +12,11 @@ import trustme
 from dify_plugin_async import InputFile, OpenAICompatibleLLM
 from dify_plugin_async.http import request_client
 
-from .test_http_calls import respond, vendor
 from .tls import https_proxy, server
+from .vendor import respond, vendor
 from .wire import call, receive, reply, results, send
 
-pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("_isolated_http_env")]
+pytestmark = pytest.mark.anyio
 
 
 async def test_no_proxy_apex_cidr_and_redirects_follow_request_source(
@@ -112,6 +113,7 @@ async def test_model_sends_one_auth_header_and_respects_explicit_netrc(
     netrc.write_text('machine 127.0.0.1 login hé password ""\n', encoding="utf-8")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("NETRC")
     async with server(capture) as port:
         provider = OpenAICompatibleLLM()
         credentials = {
@@ -350,3 +352,14 @@ async def test_signed_upload_redirect_to_receipt_drops_multipart_type(
     assert second[:2] == ("/upload", "multipart/form-data")
     assert b"content" in second[2]
     assert last == ("/receipt", "", b"")
+
+
+async def test_request_client_loads_tls_and_netrc_in_one_worker_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    submit = Mock(wraps=loop.run_in_executor)
+    monkeypatch.setattr(loop, "run_in_executor", submit)
+    async with request_client():
+        pass
+    assert submit.call_count == 1

@@ -16,12 +16,12 @@ import httpx2
 import pytest
 import trustme
 
-from dify_plugin_async import InputFile, OpenAICompatibleLLM
+from dify_plugin_async import DifyPluginEnv, InputFile, OpenAICompatibleLLM
 from dify_plugin_async.file import file_parameter
 
 from ..tls import https_proxy, server
 
-pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("_isolated_http_env")]
+pytestmark = pytest.mark.anyio
 OK = b'{"object":"chat.completion"}'
 
 
@@ -277,7 +277,8 @@ async def test_cancel_releases_peer_and_pool(
 async def public_call(operation: str, url: str) -> str:
     if operation == "file":
         file = file_parameter(
-            {"dify_model_identity": "__dify__file__", "type": "document", "url": url}, 1
+            {"dify_model_identity": "__dify__file__", "type": "document", "url": url},
+            DifyPluginEnv(HTTPX_TIMEOUT=1),
         )
         assert isinstance(file, InputFile)
         return (await file.read()).hex()

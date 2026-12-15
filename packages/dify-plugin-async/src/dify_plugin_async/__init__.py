@@ -9,11 +9,21 @@ from .agent import (
     ToolEntity,
     ToolInvokeMeta,
 )
+from .app_invocations import (
+    AppInvocation,
+    ClassConfig,
+    NodeModelConfig,
+    NodeResponse,
+    ParameterConfig,
+    ParameterExtractorInvocation,
+    QuestionClassifierInvocation,
+)
 from .config import DifyPluginEnv
 from .datasource import (
     DatasourceCredentialValidationError,
     DatasourceGetPagesResponse,
     DatasourceMessage,
+    DatasourceProvider,
     DatasourceRuntime,
     GetOnlineDocumentPageContentRequest,
     OnlineDocumentDatasource,
@@ -25,7 +35,6 @@ from .datasource import (
     WebSiteInfoDetail,
 )
 from .drive import (
-    DatasourceProvider,
     OnlineDriveBrowseFilesRequest,
     OnlineDriveBrowseFilesResponse,
     OnlineDriveChecksum,
@@ -37,12 +46,16 @@ from .drive import (
 )
 from .endpoint import Endpoint
 from .errors import (
+    ChannelClosedError,
+    CredentialsValidateFailedError,
     InvokeAuthorizationError,
     InvokeBadRequestError,
     InvokeConnectionError,
     InvokeError,
     InvokeRateLimitError,
     InvokeServerUnavailableError,
+    SessionClosedError,
+    StorageInvocationError,
 )
 from .file import FileUpload as File
 from .file import InputFile, UploadedFile
@@ -69,32 +82,52 @@ from .messages import (
 )
 from .model import (
     AIModel,
+    CheckPollingRequest,
     Delta,
     LargeLanguageModel,
     LLMPollingResult,
     LLMPollingStatus,
+    LLMRequest,
     LLMResult,
     LLMResultChunk,
     LLMResultChunkWithStructuredOutput,
     LLMResultWithStructuredOutput,
     ModelProvider,
+    StartPollingRequest,
     Usage,
+)
+from .model_invocations import (
+    LLMInvocation,
+    ModerationModelConfig,
+    MultiModalEmbeddingModelConfig,
+    MultiModalRerankModelConfig,
+    RerankModelConfig,
+    Speech2TextModelConfig,
+    TextEmbeddingModelConfig,
+    TTSModelConfig,
 )
 from .model_modal import (
     EmbeddingInputType,
+    EmbeddingRequest,
     EmbeddingUsage,
     ModerationModel,
+    ModerationRequest,
     MultiModalContent,
     MultiModalContentType,
+    MultimodalEmbeddingRequest,
     MultiModalEmbeddingResult,
+    MultimodalRerankRequest,
     MultiModalRerankResult,
     RerankDocument,
     RerankModel,
+    RerankRequest,
     RerankResult,
     Speech2TextModel,
+    SpeechRequest,
     TextEmbeddingModel,
     TextEmbeddingResult,
     TTSModel,
+    TTSRequest,
 )
 from .model_schema import (
     FetchFrom,
@@ -120,7 +153,7 @@ from .oauth import (
     ToolProviderOAuthError,
     TriggerOAuthCredentials,
 )
-from .openai_compatible import CredentialsValidateFailedError, OpenAICompatibleLLM
+from .openai_compatible import OpenAICompatibleLLM
 from .openai_model_types import (
     OpenAICompatibleEmbedding,
     OpenAICompatibleRerank,
@@ -128,19 +161,20 @@ from .openai_model_types import (
     OpenAICompatibleTTS,
 )
 from .plugin import Plugin
-from .session import Session, StorageInvocationError, get_current_session
+from .session import Session, get_current_session
 from .tool import (
     Tool,
     ToolProvider,
     ToolProviderCredentialValidationError,
     ToolRuntime,
 )
-from .tool_invocations import ToolProviderType
+from .tool_invocations import ToolInvocation, ToolProviderType
 from .tool_schema import (
     CredentialCheckResult,
     CredentialType,
     ParameterOption,
     PromptMessageTool,
+    ToolChoice,
     ToolParameter,
     ToolParameterForm,
     ToolParameterType,
@@ -176,9 +210,13 @@ __all__ = [
     "AgentScratchpadUnit",
     "AgentStrategy",
     "AgentToolIdentity",
+    "AppInvocation",
     "AssistantMessage",
     "AssistantPromptMessage",
     "AudioPromptMessageContent",
+    "ChannelClosedError",
+    "CheckPollingRequest",
+    "ClassConfig",
     "CredentialCheckResult",
     "CredentialType",
     "CredentialsValidateFailedError",
@@ -194,6 +232,7 @@ __all__ = [
     "DifyPluginEnv",
     "DocumentPromptMessageContent",
     "EmbeddingInputType",
+    "EmbeddingRequest",
     "EmbeddingUsage",
     "Endpoint",
     "Event",
@@ -213,10 +252,12 @@ __all__ = [
     "InvokeMessage",
     "InvokeRateLimitError",
     "InvokeServerUnavailableError",
+    "LLMInvocation",
     "LLMMode",
     "LLMModelConfig",
     "LLMPollingResult",
     "LLMPollingStatus",
+    "LLMRequest",
     "LLMResult",
     "LLMResultChunk",
     "LLMResultChunkWithStructuredOutput",
@@ -231,11 +272,19 @@ __all__ = [
     "ModelSchema",
     "ModelType",
     "ModerationModel",
+    "ModerationModelConfig",
+    "ModerationRequest",
     "MultiModalContent",
     "MultiModalContentType",
+    "MultiModalEmbeddingModelConfig",
     "MultiModalEmbeddingResult",
     "MultiModalPromptMessageContent",
+    "MultiModalRerankModelConfig",
     "MultiModalRerankResult",
+    "MultimodalEmbeddingRequest",
+    "MultimodalRerankRequest",
+    "NodeModelConfig",
+    "NodeResponse",
     "OAuthCredentials",
     "OAuthRevokeResult",
     "OnlineDocumentDatasource",
@@ -254,6 +303,8 @@ __all__ = [
     "OpenAICompatibleRerank",
     "OpenAICompatibleSpeech2Text",
     "OpenAICompatibleTTS",
+    "ParameterConfig",
+    "ParameterExtractorInvocation",
     "ParameterOption",
     "ParameterRule",
     "ParameterType",
@@ -265,21 +316,33 @@ __all__ = [
     "PromptMessageContentType",
     "PromptMessageRole",
     "PromptMessageTool",
+    "QuestionClassifierInvocation",
     "RerankDocument",
     "RerankModel",
+    "RerankModelConfig",
+    "RerankRequest",
     "RerankResult",
     "Session",
+    "SessionClosedError",
     "Speech2TextModel",
+    "Speech2TextModelConfig",
+    "SpeechRequest",
+    "StartPollingRequest",
     "StorageInvocationError",
     "Subscription",
     "SubscriptionError",
     "SystemPromptMessage",
     "TTSModel",
+    "TTSModelConfig",
+    "TTSRequest",
     "TextEmbeddingModel",
+    "TextEmbeddingModelConfig",
     "TextEmbeddingResult",
     "TextPromptMessageContent",
     "Tool",
+    "ToolChoice",
     "ToolEntity",
+    "ToolInvocation",
     "ToolInvokeMessage",
     "ToolInvokeMeta",
     "ToolMessage",

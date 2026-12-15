@@ -6,11 +6,10 @@ import pytest
 
 from dify_plugin_async import OpenAICompatibleLLM
 
-from ..test_http_calls import respond, vendor
+from ..vendor import respond, vendor
 
 
 @pytest.mark.anyio
-@pytest.mark.usefixtures("_isolated_http_env")
 @pytest.mark.parametrize(
     "location",
     ["/dir/begin", "/dir/begin?q=" + "x" * 1100],

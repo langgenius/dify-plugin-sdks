@@ -2,13 +2,13 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import AsyncGenerator, AsyncIterator
+import tracemalloc
+from collections.abc import AsyncGenerator
 from pathlib import Path
-from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx2
 import pytest
-import tiktoken
 
 from dify_plugin_async import (
     AssistantMessage,
@@ -16,28 +16,26 @@ from dify_plugin_async import (
     InvokeError,
     LargeLanguageModel,
     LLMResultChunk,
+    LLMResultWithStructuredOutput,
     OpenAICompatibleLLM,
+    Session,
     Usage,
 )
+from dify_plugin_async import model as model_module
 from dify_plugin_async import openai_compatible as provider
+from dify_plugin_async.messages import (
+    AudioPromptMessageContent,
+    TextPromptMessageContent,
+)
+from dify_plugin_async.model_invocations import LLMClient, LLMInvocation
 
 from .acceptance.forward_actions import prepare
 from .acceptance.forward_stdio import invoke as invoke_stdio
 from .acceptance.forward_stdio import plugin_process
-from .test_http_calls import model_call, respond, vendor
+from .vendor import USAGE, Fragments, model_call, respond, vendor
 from .wire import results, send
 
 pytestmark = pytest.mark.anyio
-USAGE = {"prompt_tokens": 1, "completion_tokens": 1}
-
-
-class Fragments(httpx2.AsyncByteStream):
-    def __init__(self, content: bytes) -> None:
-        self.content = content
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        for offset in range(len(self.content)):
-            yield self.content[offset : offset + 1]
 
 
 async def invoke(
@@ -80,13 +78,6 @@ async def invoke(
             user_id="user",
         )
     ]
-
-
-@pytest.fixture
-def byte_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        tiktoken, "get_encoding", lambda _: SimpleNamespace(encode_ordinary=str.encode)
-    )
 
 
 @pytest.mark.usefixtures("byte_encoding")
@@ -223,6 +214,7 @@ async def test_chat_sends_supported_parts_of_a_user_message(
         ("\r\n\r\n", "text/event-stream", "data: CHUNK\r\n\r\n[DONE]"),
         (r"\r\n\r\n", "text/event-stream", "data: CHUNK\r\n\r\n[DONE]"),
         ("\n\n", "text/event-stream", "CHUNK\n\n[DONE]"),
+        ("\n\n", "text/event-stream", "data:\nCHUNK\n\n[DONE]"),
         ("\n\n", "application/json", "data: {\nMEMBERS\n}\n\ndata: [DONE]"),
         ("\n\n", "text/event-stream", "id: 1\ndata: {\nMEMBERS\n}\n\n[DONE]"),
         (
@@ -248,6 +240,58 @@ async def test_fragmented_stream(
     )
     assert [delta.message.content for delta in deltas] == ["猫", ""]
     assert deltas[-1].usage.total_tokens == 2
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_only_choice_zero_provides_text_and_state(
+    monkeypatch: pytest.MonkeyPatch, *, stream: bool
+) -> None:
+    field = "delta" if stream else "message"
+    other = {
+        "index": 1,
+        field: {
+            "content": "wrong",
+            "reasoning": "other",
+            "tool_calls": [
+                {"id": "other", "function": {"name": "ignored", "arguments": "{}"}}
+            ],
+            "opaque_body": "wrong",
+        },
+        "finish_reason": "length",
+    }
+    primary = {"index": 0, field: {"content": "answer", "opaque_body": {"key": 2}}}
+    body = json.dumps({"choices": [other, primary], "usage": USAGE})
+    if stream:
+        body = "\n\n".join([
+            body,
+            json.dumps({
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"opaque_body": False},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }),
+            json.dumps({"choices": [other], "usage": {"completion_tokens": 4}}),
+            "[DONE]",
+        ])
+    deltas = await invoke(monkeypatch, body, stream=stream)
+    assert "".join(d.message.content for d in deltas) == "answer"
+    assert not any(d.message.tool_calls for d in deltas)
+    assert deltas[0].message.opaque_body == {"key": 2}
+    if stream:
+        assert deltas[1].message.opaque_body is False
+        assert deltas[-1].finish_reason == "stop"
+        assert deltas[-1].usage.completion_tokens == 4
+
+
+async def test_stream_cannot_charge_for_an_unselected_choice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = '{"choices":[{"index":1,"delta":{"content":"other"}}]}\n\n[DONE]'
+    with pytest.raises(InvokeError, match="index 0"):
+        await invoke(monkeypatch, body, stream=True)
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -321,11 +365,26 @@ async def test_complete_tool_calls(
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("content", [None, "explanation"])
-async def test_tools_without_a_function(
-    monkeypatch: pytest.MonkeyPatch, *, stream: bool, content: str | None
+@pytest.mark.parametrize("truncated", [False, True])
+async def test_unusable_tool_calls_preserve_text_only(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stream: bool,
+    content: str | None,
+    truncated: bool,
 ) -> None:
-    message = {"tool_calls": [{"id": "orphan"}], "content": content}
+    calls = (
+        [
+            {"id": "a", "function": {"name": "send", "arguments": ""}},
+            {"id": "b", "function": {"name": "write", "arguments": "{}"}},
+        ]
+        if truncated
+        else [{"id": "orphan"}]
+    )
+    message = {"tool_calls": calls, "content": content}
     choice = {"delta" if stream else "message": message}
+    if truncated:
+        choice["finish_reason"] = "length"
     body = json.dumps({"choices": [choice], "usage": USAGE})
     if stream:
         body += "\n\n[DONE]"
@@ -336,6 +395,25 @@ async def test_tools_without_a_function(
     else:
         with pytest.raises(InvokeError, match="neither content nor tool calls"):
             await invoke(monkeypatch, body, stream=stream)
+
+
+@pytest.mark.usefixtures("byte_encoding")
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("supplied", [None, "chatcmpl-tool-provider"])
+async def test_only_provider_call_ids_contribute_to_estimated_usage(
+    monkeypatch: pytest.MonkeyPatch, *, stream: bool, supplied: str | None
+) -> None:
+    call = {"function": {"name": "read", "arguments": "{}"}}
+    if supplied:
+        call["id"] = supplied
+    choice = {"delta" if stream else "message": {"tool_calls": [call]}}
+    body = json.dumps({"choices": [choice], "usage": {"prompt_tokens": 1}})
+    if stream:
+        body += "\n\n[DONE]"
+    last = (await invoke(monkeypatch, body, stream=stream))[-1]
+    (result,) = last.message.tool_calls
+    assert result.id == supplied if supplied else result.id.startswith("chatcmpl-tool-")
+    assert last.usage.completion_tokens == 43 + (4 + len(supplied) if supplied else 0)
 
 
 async def test_truncated_stream(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -480,6 +558,20 @@ async def test_structured_output_shorthand_reaches_the_provider(
         (200, b'{"object":"secret model name"}', False, "chat.completion"),
         (200, b'{"error":{"message":"secret body"}}', False, "error"),
         (200, b'{"object":"chat.completion","error":null}', False, None),
+        (200, b'{"error":{"message":"secret body"}}', True, "error"),
+        (200, b': connected\n\ndata: {"error":"secret"}\n\n', True, "error"),
+        (200, b'data: {"choices":[]}\n\ndata: {"error":"secret"}\n\n', True, "error"),
+        (
+            200,
+            (
+                b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+                b'data: {"error":"secret"}\n\n'
+            ),
+            True,
+            "error",
+        ),
+        (200, b'data: [DONE]\n\ndata: {"error":"ignored"}\n\n', True, None),
+        (200, b"<html>Sign in</html>", True, "Could not validate"),
         (200, b": connected\n\n", True, None),
     ],
 )
@@ -496,6 +588,8 @@ async def test_wire_credential_validation(
     ) -> None:
         if status is not None:
             media_type = "text/event-stream" if stream else "application/json"
+            if body.startswith(b"<html>"):
+                media_type = "text/html"
             await respond(writer, body, media_type, status)
 
     async with vendor(endpoint) as url:
@@ -642,7 +736,7 @@ def _format_call(
             ],
         }
     })
-    monkeypatch.setattr(model, "_invoke", lambda **_kwargs: source)
+    monkeypatch.setattr(model, "_invoke", lambda _request: source)
     return model.invoke(
         model="example",
         credentials={},
@@ -778,3 +872,784 @@ async def test_template_accepts_a_usage_only_stream(
     with pytest.raises(InvokeError) as failure:
         await anext(_format_call(monkeypatch, source(), "JSON"))
     assert isinstance(failure.value.__cause__, EOFError)
+
+
+@pytest.mark.parametrize(
+    ("batches", "expected"),
+    [
+        (
+            [
+                [
+                    {
+                        "id": "B",
+                        "function": {"name": "traffic", "arguments": '{"city":"Be'},
+                    },
+                    {
+                        "id": "A",
+                        "function": {"name": "weather", "arguments": '{"city":"Am'},
+                    },
+                ],
+                [
+                    {"id": "A", "index": 0, "function": {"arguments": 'sterdam"}'}},
+                    {"id": "B", "index": 1, "function": {"arguments": 'rlin"}'}},
+                ],
+            ],
+            [
+                ("B", "traffic", '{"city":"Berlin"}'),
+                ("A", "weather", '{"city":"Amsterdam"}'),
+            ],
+        ),
+        (
+            [
+                [{"id": "A", "index": 0}, {"id": "B", "index": 1}],
+                [{"index": 1, "function": {"name": "second", "arguments": "{}"}}],
+                [{"index": 0, "function": {"name": "first", "arguments": "["}}],
+                [{"id": "C", "index": 2}],
+                [{"function": {"arguments": "]"}}],
+            ],
+            [("B", "second", "{}"), ("A", "first", "[]")],
+        ),
+        (
+            [
+                [{"id": "A"}, {"id": "B"}],
+                [{"index": 0, "function": {"name": "traffic", "arguments": '{"n":'}}],
+                [{"id": "B", "index": 0, "function": {"arguments": "2}"}}],
+                [
+                    {
+                        "id": "A",
+                        "index": 1,
+                        "function": {"name": "weather", "arguments": "{}"},
+                    }
+                ],
+            ],
+            [("B", "traffic", '{"n":2}'), ("A", "weather", "{}")],
+        ),
+        (
+            [
+                [{"id": "A", "function": {"name": "first", "arguments": "["}}],
+                [{"index": 0, "function": {"arguments": "]"}}],
+                [{"function": {"name": "second", "arguments": "{"}}],
+                [{"id": "B", "index": 1, "function": {"arguments": "}"}}],
+            ],
+            [("A", "first", "[]"), ("B", "second", "{}")],
+        ),
+        (
+            [
+                [{"function": {"name": "read", "arguments": "{"}}],
+                [{"id": "A", "index": 0}],
+                [{"index": 0, "function": {"arguments": "}"}}],
+            ],
+            [("A", "read", "{}")],
+        ),
+        (
+            [
+                [{"id": "A"}],
+                [{"index": 0, "function": {"name": "read", "arguments": "{}"}}],
+            ],
+            [("A", "read", "{}")],
+        ),
+        (
+            [
+                [{"function": {"name": "read", "arguments": "[]"}}],
+                [{"id": "B", "index": 1}],
+                [{"index": 1, "function": {"name": "read", "arguments": "{}"}}],
+            ],
+            [(None, "read", "[]"), ("B", "read", "{}")],
+        ),
+        (
+            [
+                [{"function": {"name": "first", "arguments": "[]"}}],
+                [{"id": "B", "index": 1, "function": {"name": "", "arguments": ""}}],
+                [{"index": 1, "function": {"name": "second", "arguments": "{}"}}],
+            ],
+            [(None, "first", "[]"), ("B", "second", "{}")],
+        ),
+        # Parallel tools with one omitted index bind to the single unclaimed open slot.
+        (
+            [
+                [
+                    {
+                        "index": 0,
+                        "id": "A",
+                        "type": "function",
+                        "function": {"name": "weather", "arguments": '{"city":"'},
+                    },
+                    {
+                        "index": 1,
+                        "id": "B",
+                        "type": "function",
+                        "function": {"name": "traffic", "arguments": '{"city":"'},
+                    },
+                ],
+                [
+                    {"function": {"arguments": "New "}},
+                    {"index": 0, "function": {"arguments": "Del"}},
+                ],
+                [
+                    {"index": 0, "function": {"arguments": 'hi"}'}},
+                    {"index": 1, "function": {"arguments": 'York"}'}},
+                ],
+            ],
+            [
+                ("A", "weather", '{"city":"Delhi"}'),
+                ("B", "traffic", '{"city":"New York"}'),
+            ],
+        ),
+        (
+            [
+                [
+                    {
+                        "index": 0,
+                        "id": "A",
+                        "function": {"name": "weather", "arguments": '{"city":"'},
+                    },
+                    {
+                        "index": 1,
+                        "id": "B",
+                        "function": {"name": "weather", "arguments": '{"city":"'},
+                    },
+                ],
+                [
+                    {"function": {"arguments": "New "}},
+                    {"index": 0, "function": {"arguments": "Del"}},
+                ],
+                [
+                    {"index": 0, "function": {"arguments": 'hi"}'}},
+                    {"index": 1, "function": {"arguments": 'York"}'}},
+                ],
+            ],
+            [
+                ("A", "weather", '{"city":"Delhi"}'),
+                ("B", "weather", '{"city":"New York"}'),
+            ],
+        ),
+        # Sequential unindexed zero-arg tool followed by unindexed streaming tool.
+        (
+            [
+                [{"id": "A", "function": {"name": "get_time", "arguments": ""}}],
+                [{"id": "B", "function": {"name": "weather", "arguments": '{"city":'}}],
+                [{"function": {"arguments": '"Paris"}'}}],
+            ],
+            [("A", "get_time", ""), ("B", "weather", '{"city":"Paris"}')],
+        ),
+        # Wire order is preserved when an anonymous new call precedes an explicit one.
+        (
+            [
+                [
+                    {"function": {"name": "first", "arguments": "{}"}},
+                    {
+                        "index": 1,
+                        "id": "B",
+                        "function": {"name": "second", "arguments": "{}"},
+                    },
+                ],
+            ],
+            [(None, "first", "{}"), ("B", "second", "{}")],
+        ),
+        # Split tool names concatenate; repeated full names and empty IDs stay clean.
+        (
+            [
+                [
+                    {
+                        "index": 0,
+                        "id": "A",
+                        "function": {"name": "lookup_", "arguments": '{"city":'},
+                    },
+                    {
+                        "index": 1,
+                        "id": "B",
+                        "function": {"name": "check_", "arguments": '{"city":'},
+                    },
+                ],
+                [
+                    {
+                        "index": 0,
+                        "id": "",
+                        "function": {"name": "weather", "arguments": '"Paris"}'},
+                    },
+                    {
+                        "index": 1,
+                        "id": "",
+                        "function": {"name": "traffic", "arguments": '"Lima"}'},
+                    },
+                ],
+                [
+                    {"index": 0, "function": {"name": "   ", "arguments": ""}},
+                ],
+            ],
+            [
+                ("A", "lookup_weather", '{"city":"Paris"}'),
+                ("B", "check_traffic", '{"city":"Lima"}'),
+            ],
+        ),
+        (
+            [
+                [
+                    {
+                        "index": 0,
+                        "id": "A",
+                        "function": {"name": "weather", "arguments": "{"},
+                    }
+                ],
+                [
+                    {
+                        "index": 0,
+                        "function": {"name": "weather", "arguments": '"city":"Rome"}'},
+                    }
+                ],
+            ],
+            [("A", "weather", '{"city":"Rome"}')],
+        ),
+    ],
+)
+async def test_streaming_tool_identity_and_function_order(
+    monkeypatch: pytest.MonkeyPatch, batches: list, expected: list
+) -> None:
+    records = [
+        json.dumps({"choices": [{"delta": {"tool_calls": batch}}], "usage": USAGE})
+        for batch in batches
+    ]
+    deltas = await invoke(monkeypatch, "\n\n".join([*records, "[DONE]"]), stream=True)
+    calls = deltas[-1].message.tool_calls
+    assert [(c.function.name, c.function.arguments) for c in calls] == [
+        (name, arguments) for _, name, arguments in expected
+    ]
+    assert len({c.id for c in calls}) == len(calls)
+    for call, (call_id, _, _) in zip(calls, expected, strict=True):
+        if call_id is None:
+            assert call.id.startswith("chatcmpl-tool-")
+        else:
+            assert call.id == call_id
+
+
+async def test_streaming_rejects_conflicting_ids_for_one_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = [
+        json.dumps({"choices": [{"delta": {"tool_calls": [piece]}}], "usage": USAGE})
+        for piece in (
+            {"id": "A", "index": 0},
+            {"id": "B", "index": 0, "function": {"name": "write", "arguments": "{}"}},
+        )
+    ]
+    with pytest.raises(InvokeError, match="Conflicting tool call IDs for index 0"):
+        await invoke(monkeypatch, "\n\n".join([*records, "[DONE]"]), stream=True)
+
+
+@pytest.mark.parametrize(
+    "batches",
+    [
+        # Two open unindexed parallel calls followed by an anonymous continuation.
+        [
+            [{"function": {"name": name, "arguments": "["}} for name in ("one", "two")],
+            [{"function": {"arguments": ""}}, {"function": {"arguments": "2"}}],
+        ],
+        # Three open indexed parallel calls where only one index is claimed in batch 2.
+        [
+            [
+                {"index": 0, "id": "A", "function": {"name": "a", "arguments": "["}},
+                {"index": 1, "id": "B", "function": {"name": "b", "arguments": "["}},
+                {"index": 2, "id": "C", "function": {"name": "c", "arguments": "["}},
+            ],
+            [
+                {"function": {"arguments": "1"}},
+                {"index": 0, "function": {"arguments": "0]"}},
+            ],
+        ],
+        # Two open indexed calls followed by two anonymous continuations.
+        [
+            [
+                {"index": 0, "id": "A", "function": {"name": "a", "arguments": "["}},
+                {"index": 1, "id": "B", "function": {"name": "b", "arguments": "["}},
+            ],
+            [
+                {"function": {"arguments": "1]"}},
+                {"function": {"arguments": "2]"}},
+            ],
+        ],
+    ],
+)
+async def test_streaming_rejects_ambiguous_anonymous_tool_continuations(
+    monkeypatch: pytest.MonkeyPatch, batches: list
+) -> None:
+    records = [
+        json.dumps({"choices": [{"delta": {"tool_calls": batch}}], "usage": USAGE})
+        for batch in batches
+    ]
+    with pytest.raises(InvokeError, match="Ambiguous tool call delta"):
+        await invoke(monkeypatch, "\n\n".join([*records, "[DONE]"]), stream=True)
+
+
+async def test_streaming_tool_name_doubled_prefix_cumulative_and_non_str(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tools = [
+        {"name": "aa_search", "description": "search", "parameters": {}},
+        {"name": "get_weather", "description": "weather", "parameters": {}},
+    ]
+    batches = [
+        [
+            {"index": 0, "id": "A", "function": {"name": "a", "arguments": "{}"}},
+            {"index": 1, "id": "B", "function": {"name": "get", "arguments": "{}"}},
+            {"index": 2, "id": "C", "function": {"name": 123, "arguments": "{}"}},
+        ],
+        [
+            {"index": 0, "function": {"name": "a", "arguments": ""}},
+            {"index": 1, "function": {"name": "get_weather", "arguments": ""}},
+        ],
+        [
+            {"index": 0, "function": {"name": "_search", "arguments": ""}},
+        ],
+    ]
+    records = [
+        json.dumps({"choices": [{"delta": {"tool_calls": batch}}], "usage": USAGE})
+        for batch in batches
+    ]
+    deltas = await invoke(
+        monkeypatch, "\n\n".join([*records, "[DONE]"]), stream=True, tools=tools
+    )
+    calls = deltas[-1].message.tool_calls
+    assert [(c.id, c.function.name, c.function.arguments) for c in calls] == [
+        ("A", "aa_search", "{}"),
+        ("B", "get_weather", "{}"),
+    ]
+
+
+def test_fragmented_parallel_tool_calls_fit_in_one_megabyte() -> None:
+    buffer = provider.ToolCallBuffer()
+    width = 4
+    rounds = 4096
+    buffer.add([
+        {"index": i, "id": str(i), "function": {"name": "read", "arguments": '"'}}
+        for i in range(width)
+    ])
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        for step in range(rounds):
+            buffer.add([
+                {"index": i, "function": {"arguments": str(i) * (1 + (step + i) % 8)}}
+                for i in range(width)
+            ])
+        retained = tracemalloc.get_traced_memory()[0] - before
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    assert retained < 1024 * 1024
+    buffer.add([{"index": i, "function": {"arguments": '"'}} for i in range(width)])
+    arguments = [
+        (call["id"], json.loads(call["function"]["arguments"]))
+        for call in buffer.complete()
+    ]
+    expected_length = rounds // 8 * sum(range(1, 9))
+    assert arguments == [(str(i), str(i) * expected_length) for i in range(width)]
+
+
+async def test_streaming_ignores_malformed_tool_call_indices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    malformed = [
+        {"index": "0", "function": {"name": "bad_str", "arguments": "{}"}},
+        {"index": True, "function": {"name": "bad_bool", "arguments": "{}"}},
+        {"index": -1, "function": {"name": "bad_neg", "arguments": "{}"}},
+        {"index": [], "function": {"name": "bad_list", "arguments": "{}"}},
+        {"index": 0, "id": "ok-1", "function": {"name": "read", "arguments": "{}"}},
+    ]
+    body = (
+        "data: "
+        + json.dumps({
+            "choices": [{"delta": {"tool_calls": malformed}}],
+            "usage": USAGE,
+        })
+        + "\n\ndata: [DONE]"
+    )
+    deltas = await invoke(monkeypatch, body, stream=True)
+    calls = deltas[-1].message.tool_calls
+    assert [(call.id, call.function.name) for call in calls] == [("ok-1", "read")]
+
+    for bad_calls in (malformed[:4], {"index": 0, "id": "not-a-list"}, 123):
+        only_malformed = (
+            "data: "
+            + json.dumps({
+                "choices": [{"delta": {"tool_calls": bad_calls}}],
+                "usage": USAGE,
+            })
+            + "\n\ndata: [DONE]"
+        )
+        with pytest.raises(InvokeError, match="neither content nor tool calls"):
+            await invoke(monkeypatch, only_malformed, stream=True)
+
+    reasoning_stream = (
+        "\n\n".join(
+            "data: " + json.dumps({"choices": [{"delta": delta}], "usage": USAGE})
+            for delta in (
+                {"reasoning_content": "step 1 "},
+                {"tool_calls": malformed[:2]},
+                {"reasoning_content": "step 2"},
+                {"content": "done"},
+            )
+        )
+        + "\n\ndata: [DONE]"
+    )
+    reasoning_deltas = await invoke(monkeypatch, reasoning_stream, stream=True)
+    joined = "".join(delta.message.content for delta in reasoning_deltas)
+    assert joined == "<think>\nstep 1 step 2\n</think>done"
+
+
+async def test_streaming_tool_call_edge_cases_and_malformed_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Unhashable & falsy names, poisoned siblings, double anonymous continuations,
+    # 3-chunk cumulative name, whitespace echo, primitive JSON "1" + ".5",
+    # empty anonymous deltas, and trailing whitespace after complete JSON.
+    tools = [
+        {"name": "get_weather", "description": "weather", "parameters": {}},
+    ]
+    batches = [
+        [
+            {"index": 0, "id": "A", "function": {"name": "get", "arguments": ""}},
+            {
+                "index": 1,
+                "id": "B",
+                "function": {"name": ["unhashable"], "arguments": "{}"},
+            },
+            {"index": 2, "id": "C", "function": {"name": 0, "arguments": "{}"}},
+            {
+                "index": 3,
+                "id": "D",
+                "type": 0,
+                "function": {"name": "bad_type", "arguments": "{"},
+            },
+        ],
+        [
+            {"index": 0, "function": {"name": "get_wea", "arguments": "1"}},
+            {"function": {}},
+            {},
+        ],
+        [
+            {"index": 0, "function": {"name": " get_weather ", "arguments": ""}},
+        ],
+        [
+            {"function": {"name": "   ", "arguments": "."}},
+            {"function": {"arguments": "5"}},
+        ],
+        [
+            {"index": 0, "function": {"name": "get_weather", "arguments": ""}},
+            {"function": {"arguments": "   \n"}},
+        ],
+    ]
+    records = [
+        json.dumps({"choices": [{"delta": {"tool_calls": batch}}], "usage": USAGE})
+        for batch in batches
+    ]
+    deltas = await invoke(
+        monkeypatch, "\n\n".join([*records, "[DONE]"]), stream=True, tools=tools
+    )
+    calls = deltas[-1].message.tool_calls
+    assert [(c.id, c.function.name, c.function.arguments) for c in calls] == [
+        ("A", "get_weather", "1.5"),
+    ]
+
+    # Reject non-standard JSON constants (NaN / Infinity) instead of completing them.
+    nan_stream = "\n\n".join([
+        json.dumps({
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "N",
+                                "function": {"name": "f", "arguments": "NaN"},
+                            }
+                        ]
+                    }
+                }
+            ],
+            "usage": USAGE,
+        }),
+        "[DONE]",
+    ])
+    with pytest.raises(InvokeError, match="neither content nor tool calls"):
+        await invoke(monkeypatch, nan_stream, stream=True)
+
+    # Duplicate unindexed call ID on completed call raises Duplicate tool call ID.
+    dup_stream = "\n\n".join([
+        json.dumps({
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"id": "dup", "function": {"name": "a", "arguments": "{}"}}
+                        ]
+                    }
+                }
+            ],
+            "usage": USAGE,
+        }),
+        json.dumps({
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"id": "dup", "function": {"name": "b", "arguments": "{}"}}
+                        ]
+                    }
+                }
+            ],
+            "usage": USAGE,
+        }),
+        "[DONE]",
+    ])
+    with pytest.raises(InvokeError, match="Duplicate tool call ID: dup"):
+        await invoke(monkeypatch, dup_stream, stream=True)
+
+    # Late key does NOT hijack complete last call, and fails closed with 2 open calls.
+    late_complete = "\n\n".join([
+        json.dumps({
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"function": {"name": "done", "arguments": "{}"}}
+                        ]
+                    }
+                }
+            ],
+            "usage": USAGE,
+        }),
+        json.dumps({
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 1, "id": "B", "function": {"arguments": "bad"}}
+                        ]
+                    }
+                }
+            ],
+            "usage": USAGE,
+        }),
+        "[DONE]",
+    ])
+    late_deltas = await invoke(monkeypatch, late_complete, stream=True)
+    assert [
+        (c.function.name, c.function.arguments)
+        for c in late_deltas[-1].message.tool_calls
+    ] == [
+        ("done", "{}"),
+    ]
+
+    for ambiguous_batches in (
+        # Parallel unindexed calls: one zero-arg, one partial -> fail closed!
+        [
+            [
+                {"id": "A", "function": {"name": "noop", "arguments": ""}},
+                {"id": "B", "function": {"name": "search", "arguments": '{"q":'}},
+            ],
+            [{"function": {"arguments": '"hi"}'}}],
+        ],
+        # Late-keyed continuation with 2 compatible open calls -> fail closed!
+        [
+            [
+                {"function": {"name": "a", "arguments": "["}},
+                {"function": {"name": "b", "arguments": "["}},
+            ],
+            [{"index": 0, "function": {"arguments": "1]"}}],
+        ],
+    ):
+        body = "\n\n".join([
+            *(
+                json.dumps({
+                    "choices": [{"delta": {"tool_calls": batch}}],
+                    "usage": USAGE,
+                })
+                for batch in ambiguous_batches
+            ),
+            "[DONE]",
+        ])
+        with pytest.raises(InvokeError, match="Ambiguous tool call delta"):
+            await invoke(monkeypatch, body, stream=True)
+
+
+async def test_stream_and_result_defensive_parsing_and_empty_completion_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # _result with message: null and non-list tool_calls raises InvokeError cleanly.
+    for payload in (
+        {"choices": [{"message": None}], "usage": USAGE},
+        {
+            "choices": [{"message": {"tool_calls": "not-a-list", "content": None}}],
+            "usage": USAGE,
+        },
+    ):
+        with pytest.raises(InvokeError, match="neither content nor tool calls"):
+            await invoke(monkeypatch, json.dumps(payload), stream=False)
+
+    # Empty delimiter defaults to "\n\n", function_call preserves id and ignores
+    # non-dict values, and empty delta.content does not fall back to choice.text.
+    fn_stream = "\n\n".join([
+        json.dumps({
+            "choices": [
+                {"delta": {"content": "", "function_call": "ignored"}, "text": "wrong"}
+            ],
+            "usage": USAGE,
+        }),
+        json.dumps({
+            "choices": [
+                {
+                    "delta": {
+                        "function_call": {
+                            "id": "fn-9",
+                            "name": "calc",
+                            "arguments": "{}",
+                        }
+                    }
+                }
+            ],
+            "usage": USAGE,
+        }),
+        "[DONE]",
+    ])
+    deltas = await invoke(
+        monkeypatch, fn_stream, stream=True, delimiter="", call_mode="function_call"
+    )
+    assert not "".join(
+        d.message.content for d in deltas if isinstance(d.message.content, str)
+    )
+    assert [
+        (c.id, c.function.name, c.function.arguments)
+        for c in deltas[-1].message.tool_calls
+    ] == [
+        ("fn-9", "calc", "{}"),
+    ]
+
+    # Empty prompt_messages in completion mode returns 0 tokens instead of IndexError.
+    assert (
+        await OpenAICompatibleLLM().get_num_tokens("m", {"mode": "completion"}, []) == 0
+    )
+
+
+@pytest.mark.usefixtures("byte_encoding")
+async def test_usage_handles_non_user_multimodal_content_parts() -> None:
+    model = OpenAICompatibleLLM()
+    tokens = await model.get_num_tokens(
+        "m",
+        {"mode": "chat"},
+        [
+            AssistantMessage(
+                content=[
+                    TextPromptMessageContent(data="hello"),
+                    AudioPromptMessageContent(
+                        format="wav", mime_type="audio/wav", base64_data="YQ=="
+                    ),
+                ]
+            )
+        ],
+    )
+    assert tokens == 20
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        (["`foo`"], "`foo`"),
+        (["``foo``"], "``foo``"),
+        (["\n", "```json\n", '{"ok":1}', "\n```", " trailing"], '{"ok":1}\n'),
+        (["hello", "`"], "hello`"),
+        (["hello", "``"], "hello``"),
+        (["   "], "   "),
+    ],
+)
+async def test_code_block_handles_leading_trailing_backticks_and_whitespace(
+    monkeypatch: pytest.MonkeyPatch, parts: list[str], expected: str
+) -> None:
+    terminal = LLMResultChunk(
+        model="example",
+        delta=Delta(
+            index=99,
+            message=AssistantMessage(content=None),
+            finish_reason="stop",
+            usage=Usage.empty(),
+        ),
+    )
+
+    async def source() -> AsyncGenerator[LLMResultChunk, None]:
+        for idx, part in enumerate(parts, start=1):
+            await asyncio.sleep(0)
+            yield LLMResultChunk(
+                model="example",
+                delta=Delta(index=idx, message=AssistantMessage(content=part)),
+            )
+        yield terminal
+
+    chunks = [chunk async for chunk in _format_call(monkeypatch, source(), "JSON")]
+    assert chunks[-1] == terminal
+    text = "".join(
+        content
+        for chunk in chunks
+        if isinstance(content := chunk.delta.message.content, str)
+    )
+    assert text == expected
+
+
+async def test_llm_invocation_preserves_empty_structured_output_dict() -> None:
+    async def fake_invoke(_kind: str, _payload: dict) -> AsyncGenerator[dict, None]:
+        await asyncio.sleep(0)
+        yield {
+            "model": "m",
+            "structured_output": {},
+            "delta": {
+                "index": 0,
+                "message": {"role": "assistant", "content": "{}"},
+                "finish_reason": "stop",
+            },
+        }
+
+    session = Mock(spec=Session, invoke=fake_invoke)
+    request = LLMInvocation.model_validate({
+        "config": {"provider": "p", "model": "m", "mode": "chat"},
+        "prompt_messages": [{"role": "user", "content": "hi"}],
+        "structured_output_schema": {"type": "object"},
+    })
+    result = await LLMClient(session).complete(request)
+    assert isinstance(result, LLMResultWithStructuredOutput)
+    assert result.structured_output == {}
+
+
+async def test_concurrent_shared_model_calls_keep_independent_started_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ticks = iter([10.0, 25.0, 30.0, 65.0])
+    monkeypatch.setattr(model_module, "perf_counter", lambda: next(ticks))
+    first_done = asyncio.Event()
+    second_entered = asyncio.Event()
+    model = LargeLanguageModel.from_declarations({
+        "m": {"model": "m", "model_type": "llm", "model_properties": {}}
+    })
+
+    async def fast_call() -> float:
+        with model.invoke_errors():
+            await second_entered.wait()
+            usage = await model._calc_response_usage("m", {}, 1, 1)
+            return usage.latency
+
+    async def slow_call() -> float:
+        with model.invoke_errors():
+            second_entered.set()
+            await first_done.wait()
+            usage = await model._calc_response_usage("m", {}, 1, 1)
+            return usage.latency
+
+    async def run_fast() -> float:
+        try:
+            return await fast_call()
+        finally:
+            first_done.set()
+
+    fast_latency, slow_latency = await asyncio.gather(run_fast(), slow_call())
+    assert fast_latency == pytest.approx(20.0)
+    assert slow_latency == pytest.approx(40.0)
+    assert model.started_at == 0

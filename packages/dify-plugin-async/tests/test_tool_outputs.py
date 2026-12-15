@@ -11,6 +11,7 @@ from uuid import UUID
 import pytest
 import yaml
 
+from .acceptance.forward_stdio import drain_stdout
 from .wire import call, receive, send, startup
 
 
@@ -50,7 +51,6 @@ async def _capture(directory: Path, python: str, *, released: bool) -> list[dict
         cwd=directory,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
     )
     try:
         manifest = await startup(child, "Installed tool: store")
@@ -77,6 +77,7 @@ async def _capture(directory: Path, python: str, *, released: bool) -> list[dict
                 responses.append(frame)
                 if frame["data"]["type"] == "end":
                     break
+        await drain_stdout(child, release=released)
         return responses
     finally:
         if child.returncode is None:
@@ -160,6 +161,7 @@ async def test_startup_reports_each_tool_provider_before_the_models(
             "Installed tool: second",
             "Installed model: local",
         )
+        await drain_stdout(child, release=False)
     finally:
         if child.returncode is None:
             child.terminate()

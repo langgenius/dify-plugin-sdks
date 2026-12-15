@@ -51,13 +51,15 @@ class DatasourceOAuthError(Exception):
 
 
 def _credentials(result: OAuthCredentials | ToolOAuthCredentials) -> OAuthCredentials:
-    return OAuthCredentials.model_validate({
-        "metadata": {"avatar_url": result.avatar_url, "name": result.name}
+    if isinstance(result, OAuthCredentials):
+        return result
+    return OAuthCredentials(
+        metadata={"avatar_url": result.avatar_url, "name": result.name}
         if isinstance(result, DatasourceOAuthCredentials)
         else {},
-        "credentials": result.credentials,
-        "expires_at": result.expires_at,
-    })
+        credentials=result.credentials,
+        expires_at=-1 if result.expires_at is None else result.expires_at,
+    )
 
 
 class OAuthProvider:
@@ -153,7 +155,9 @@ class TriggerOAuthProvider(OAuthProvider):
             request=request,
         )
         return OAuthCredentials(
-            credentials=result.credentials, expires_at=result.expires_at or -1
+            metadata=result.metadata if isinstance(result, OAuthCredentials) else {},
+            credentials=result.credentials,
+            expires_at=result.expires_at or -1,
         )
 
     async def oauth_refresh_credentials(

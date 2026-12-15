@@ -1,7 +1,14 @@
 from collections.abc import AsyncGenerator, Callable
-from contextlib import aclosing
 
-from dify_plugin_async import Tool, ToolMessage, ToolProvider, get_current_session
+from dify_plugin_async import (
+    LLMInvocation,
+    LLMModelConfig,
+    Tool,
+    ToolMessage,
+    ToolProvider,
+    UserPromptMessage,
+    get_current_session,
+)
 
 cancel_request: Callable[[str], bool] | None = None
 
@@ -18,21 +25,22 @@ class Lookup(Tool):
             assert cancel_request is not None
             yield self.create_json_message({"cancelled": cancel_request(target)})
         elif tool_parameters.get("model"):
-            stream = tool_parameters.get("stream", False)
-            response = await self.session.model.llm.invoke(
-                {
-                    "model": tool_parameters.get("model_name", "test"),
-                    "provider": tool_parameters.get("model_provider", "local"),
-                    "mode": "chat",
-                },
-                [{"role": "user", "content": "Hello"}],
-                stream=stream,
+            request = LLMInvocation(
+                config=LLMModelConfig(
+                    model=tool_parameters.get("model_name", "test"),
+                    provider=tool_parameters.get("model_provider", "local"),
+                    mode="chat",
+                ),
+                prompt_messages=[UserPromptMessage(content="Hello")],
             )
-            if stream:
-                async with aclosing(response) as chunks:
+            if tool_parameters.get("stream"):
+                async with self.session.model.llm.stream(request) as chunks:
                     async for chunk in chunks:
-                        yield self.create_text_message(chunk.delta.message.content)
+                        yield self.create_text_message(
+                            chunk.delta.message.get_text_content()
+                        )
             else:
+                response = await self.session.model.llm.complete(request)
                 yield self.create_json_message(response.model_dump(mode="json"))
         elif "file" in tool_parameters:
             data = await tool_parameters["file"].read()

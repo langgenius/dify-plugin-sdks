@@ -88,6 +88,23 @@ def failure(frames: list[dict], name: str, detail: str) -> list[dict]:
     return stream
 
 
+async def test_credential_errors_allow_retry(
+    datasource_plugin: asyncio.subprocess.Process,
+) -> None:
+    validate = "validate_datasource_credentials"
+    for request, detail in [
+        (call(validate, "absent"), "Datasource provider absent not found"),
+        (call(validate, "documents", credentials={}), "invalid credentials"),
+    ]:
+        assert not failure(
+            await invoke(datasource_plugin, request, "invalid"), "ValueError", detail
+        )
+    assert await invoke(datasource_plugin, call(validate, "documents"), "retry") == [
+        {"type": "stream", "data": {"result": True}},
+        END,
+    ]
+
+
 async def test_crawl_errors_and_drive_pagination(
     datasource_plugin: asyncio.subprocess.Process,
 ) -> None:
@@ -141,6 +158,21 @@ async def test_crawl_errors_and_drive_pagination(
         False,
         None,
     )
+    broken = call(DOWNLOAD, "drive", request={"id": "broken"})
+    assert failure(
+        await invoke(datasource_plugin, broken, "broken"),
+        "ValueError",
+        "download interrupted",
+    ) == [
+        {
+            "type": "stream",
+            "data": {
+                "type": "blob",
+                "message": {"blob": "ZGF0YQ=="},
+                "meta": {"mime_type": "text/plain", "file_name": "example.txt"},
+            },
+        }
+    ]
     download = call(DOWNLOAD, "drive", datasource="probe", request={"id": "文件"})
     assert await invoke(datasource_plugin, download, "records") == [
         {
@@ -185,6 +217,10 @@ async def test_document_runtime_inline_blob_and_failure_order(
         {
             "type": "stream",
             "data": {"type": "json", "message": {"json_object": page}, "meta": None},
+        },
+        {
+            "type": "stream",
+            "data": {"type": "text", "message": {"text": "00ff"}, "meta": None},
         },
         END,
     ]

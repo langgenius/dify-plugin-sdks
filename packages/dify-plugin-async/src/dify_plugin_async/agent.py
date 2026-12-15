@@ -3,19 +3,17 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Mapping, Sequence
-from contextlib import aclosing
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Self
+from typing import Any, Literal, Self
 
-import tiktoken
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .declarations import declaration, implementation
+from .declarations import load_members
 from .i18n import I18nObject
 from .invoke_message import InvokeMessage
-from .messages import PromptMessage, parse_prompt_message
-from .model import Usage
+from .messages import ParsedPromptMessage, PromptMessage, parse_prompt_message
 from .model_schema import LLMModelConfig, ModelSchema
+from .session import Session
 from .tool import ToolLike, ToolProvider
 from .tool_invocations import ToolProviderType
 from .tool_schema import (
@@ -24,10 +22,8 @@ from .tool_schema import (
     ToolParameter,
     ToolParameterType,
 )
-from .workers import run_blocking
-
-if TYPE_CHECKING:
-    from .session import Session
+from .usage import count_text_tokens
+from .workers import closing_stream, run_blocking
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +38,7 @@ class AgentRuntime:
 
 
 class AgentProvider(ToolProvider):
-    async def validate_credentials(self, credentials: dict) -> None:
+    async def validate_credentials(self, credentials: dict[str, Any]) -> None:
         pass
 
 
@@ -62,12 +58,13 @@ class ToolEntity(BaseModel):
     identity: AgentToolIdentity
     parameters: list[ToolParameter] = Field(default_factory=list)
     description: _Description | None = None
-    output_schema: dict | None = None
+    output_schema: dict[str, object] | None = None
     credential_id: str | None = None
     credential_type: CredentialType | None = None
     has_runtime_parameters: bool = False
-    provider_type: ToolProviderType = ToolProviderType.BUILT_IN
-    runtime_parameters: dict = Field(default_factory=dict)
+    # Dify can describe plugins here even though the daemon cannot invoke that type.
+    provider_type: ToolProviderType | Literal["plugin"] = ToolProviderType.BUILT_IN
+    runtime_parameters: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("parameters", mode="before")
     @classmethod
@@ -77,23 +74,15 @@ class ToolEntity(BaseModel):
 
 class AgentModelConfig(LLMModelConfig):
     entity: ModelSchema | None = None
-    history_prompt_messages: list[PromptMessage] = Field(default_factory=list)
-
-    @field_validator("history_prompt_messages", mode="before")
-    @classmethod
-    def normalize_history(cls, value: object) -> list[PromptMessage]:
-        if not isinstance(value, list):
-            msg = "prompt_messages must be a list"
-            raise TypeError(msg)
-        return [parse_prompt_message(item) for item in value]
+    history_prompt_messages: list[ParsedPromptMessage] = Field(default_factory=list)
 
 
 class AgentScratchpadUnit(BaseModel):
     class Action(BaseModel):
         action_name: str
-        action_input: dict | str
+        action_input: dict[str, object] | str
 
-        def to_dict(self) -> dict:
+        def to_dict(self) -> dict[str, object]:
             return {"action": self.action_name, "action_input": self.action_input}
 
     agent_response: str | None = ""
@@ -112,7 +101,7 @@ class AgentScratchpadUnit(BaseModel):
 class ToolInvokeMeta(BaseModel):
     time_cost: float
     error: str | None = None
-    tool_config: dict | None = None
+    tool_config: dict[str, object] | None = None
 
     @classmethod
     def empty(cls) -> Self:
@@ -122,7 +111,7 @@ class ToolInvokeMeta(BaseModel):
     def error_instance(cls, error: str) -> Self:
         return cls(time_cost=0, error=error, tool_config={})
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, object]:
         return self.model_dump()
 
 
@@ -134,33 +123,18 @@ class AgentStrategy(ToolLike[AgentInvokeMessage], ABC):
         self.session = session
 
     @abstractmethod
-    def _invoke(self, parameters: dict) -> AsyncGenerator[InvokeMessage, None]: ...
+    def _invoke(
+        self, parameters: dict[str, Any]
+    ) -> AsyncGenerator[InvokeMessage, None]: ...
 
-    def invoke(self, parameters: dict) -> AsyncGenerator[InvokeMessage, None]:
-        return self._invoke(
-            self._convert_parameters(parameters, self.session.config.HTTPX_TIMEOUT)
-        )
-
-    @staticmethod
-    def increase_usage(
-        final_llm_usage_dict: dict[str, Usage | None], usage: Usage
-    ) -> None:
-        total = final_llm_usage_dict["usage"]
-        if total is None:
-            final_llm_usage_dict["usage"] = usage.model_copy()
-            return
-        total.prompt_tokens += usage.prompt_tokens
-        total.completion_tokens += usage.completion_tokens
-        total.total_tokens += usage.total_tokens
-        total.prompt_price += usage.prompt_price
-        total.completion_price += usage.completion_price
-        total.total_price += usage.total_price
+    def invoke(self, parameters: dict[str, Any]) -> AsyncGenerator[InvokeMessage, None]:
+        return self._invoke(self._convert_parameters(parameters, self.session.config))
 
     async def recalc_llm_max_tokens(
         self,
         model_entity: ModelSchema,
-        prompt_messages: Sequence[PromptMessage | Mapping],
-        parameters: dict,
+        prompt_messages: Sequence[PromptMessage | Mapping[str, object]],
+        parameters: dict[str, Any],
     ) -> int | None:
         limit = model_entity.model_properties.get("context_size")
         if limit is None:
@@ -187,14 +161,14 @@ class AgentStrategy(ToolLike[AgentInvokeMessage], ABC):
 
     @staticmethod
     def _get_num_tokens_by_gpt2(
-        prompt_messages: Sequence[PromptMessage | Mapping],
+        prompt_messages: Sequence[PromptMessage | Mapping[str, object]],
     ) -> int:
         text = " ".join(
             content
             for message in prompt_messages
             if (content := parse_prompt_message(message).get_text_content())
         )
-        return len(tiktoken.get_encoding("gpt2").encode_ordinary(text))
+        return count_text_tokens(text)
 
     def _init_prompt_tools(
         self, tools: list[ToolEntity] | None
@@ -226,19 +200,21 @@ class AgentStrategy(ToolLike[AgentInvokeMessage], ABC):
         tool: ToolEntity, prompt_tool: PromptMessageTool
     ) -> PromptMessageTool:
         for param in tool.parameters:
-            if param.form is not ToolParameter.ToolParameterForm.LLM or param.type in {
-                ToolParameterType.FILE,
-                ToolParameterType.FILES,
-            }:
+            if (
+                param.form is not ToolParameter.ToolParameterForm.LLM
+                or param.type.is_file
+            ):
                 continue
-            schema = (
-                dict(param.input_schema)
-                if param.input_schema is not None
-                else param.type.to_prompt_schema(param.llm_description or "")
+            prompt_tool.parameters["properties"][param.name] = (
+                param.type.to_prompt_schema(
+                    param.llm_description or "",
+                    options=param.options
+                    if param.type is ToolParameterType.SELECT
+                    else None,
+                    multiple=param.multiple,
+                    input_schema=param.input_schema,
+                )
             )
-            if param.type == ToolParameterType.SELECT and param.options:
-                schema["enum"] = [option.value for option in param.options]
-            prompt_tool.parameters["properties"][param.name] = schema
             required = prompt_tool.parameters["required"]
             if param.required and param.name not in required:
                 required.append(param.name)
@@ -250,28 +226,21 @@ class AgentInvokeRequest(BaseModel):
     user_id: str
     agent_strategy_provider: str
     agent_strategy: str
-    agent_strategy_params: dict
+    agent_strategy_params: dict[str, Any]
 
 
 class Agents:
     def __init__(self) -> None:
         self.providers: dict[str, dict[str, type[AgentStrategy]]] = {}
 
-    def load(self, entry: dict) -> str:
+    def load(self, entry: dict[str, Any]) -> str:
         provider = entry["identity"]["name"]
-        strategies = {}
-        for path in entry.get("strategies", []):
-            spec = declaration(path)
-            name = spec["identity"]["name"]
-            strategies[name] = implementation(
-                [spec["extra"]["python"]["source"]], AgentStrategy
-            )
-        self.providers[provider] = strategies
+        self.providers[provider] = load_members(entry, "strategies", AgentStrategy)
         return provider
 
     async def dispatch(
-        self, session: Session, data: dict
-    ) -> AsyncGenerator[dict, None]:
+        self, session: Session, data: dict[str, Any]
+    ) -> AsyncGenerator[dict[str, Any], None]:
         if data.get("action") != "invoke_agent_strategy":
             return
         request = AgentInvokeRequest.model_validate(data)
@@ -281,7 +250,12 @@ class Agents:
             msg = f"Agent `{name}` not found for provider `{provider}`"
             raise ValueError(msg)
         agent = strategy(AgentRuntime(request.user_id), session)
-        async with aclosing(agent.invoke(request.agent_strategy_params)) as outputs:
+        offsets: dict[str, int] = {}
+        async with closing_stream(
+            agent.invoke(request.agent_strategy_params)
+        ) as outputs:
             async for output in outputs:
-                for frame in output.frames():
+                for frame in session.frames.agent_frames(output, offsets):
                     yield frame
+                    del frame
+                del output

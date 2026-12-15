@@ -8,7 +8,9 @@ import pytest
 
 from dify_plugin_async import (
     I18nObject,
+    LargeLanguageModel,
     ModelFeature,
+    ModelPropertyKey,
     OpenAICompatibleEmbedding,
     OpenAICompatibleLLM,
     OpenAICompatibleTTS,
@@ -22,7 +24,7 @@ from dify_plugin_async.model_schema import (
     PriceType,
 )
 
-from .test_http_calls import respond, vendor
+from .vendor import respond, vendor
 
 pytestmark = pytest.mark.anyio
 
@@ -75,10 +77,117 @@ async def test_custom_schema_drives_embedding_and_speech_helpers() -> None:
     assert await tts.get_tts_model_mime_type("custom", credentials) == "audio/ogg"
     limit = await tts._get_model_word_limit("custom", credentials)
     assert limit is not None
-    assert tts._split_text_into_sentences("ab。cdef", limit) == ["ab。", "cde", "f"]
+    sentences = tts._split_text_into_sentences("ab。cdef", limit)
+    assert next(sentences) == "ab。"
+    assert list(sentences) == ["cde", "f"]
 
 
-class CustomBounds(OpenAICompatibleLLM):
+async def test_formatted_completions_use_their_own_declared_prices() -> None:
+    class CatalogModel(OpenAICompatibleLLM):
+        revision = 0
+
+        entry = ModelSchema.model_validate({
+            "model": "m",
+            "model_type": "llm",
+            "model_properties": {"mode": "completion"},
+            "parameter_rules": [
+                {"name": "response_format", "use_template": "response_format"},
+                {
+                    "name": "revision",
+                    "type": "int",
+                    "required": True,
+                    "default": 1,
+                },
+            ],
+            "pricing": {
+                "input": 1,
+                "output": 2,
+                "unit": 1,
+                "currency": "EUR",
+            },
+        })
+
+        async def get_model_schema(
+            self, model: str, credentials: dict | None = None
+        ) -> ModelSchema:
+            del model, credentials
+            self.revision += 1
+            self.entry.parameter_rules[1].default = self.revision
+            assert self.entry.pricing is not None
+            self.entry.pricing.input = Decimal(self.revision)
+            self.entry.pricing.output = Decimal(self.revision * 2)
+            return self.entry
+
+    prompts = []
+
+    async def serve(
+        _path: str, _headers: dict, body: bytes, writer: asyncio.StreamWriter
+    ) -> None:
+        payload = json.loads(body)
+        prompts.append(payload["prompt"])
+        answer = json.dumps({
+            "choices": [{"text": str(payload["revision"])}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3},
+        }).encode()
+        if payload["stream"]:
+            answer = b"data: " + answer + b"\n\ndata: [DONE]\n\n"
+        await respond(writer, answer, "application/json")
+
+    model = CatalogModel()
+    async with vendor(serve) as endpoint:
+        credentials = {"mode": "completion", "endpoint_url": endpoint}
+
+        async def run(*, stream: bool) -> int:
+            chunks = [
+                chunk
+                async for chunk in model.invoke(
+                    model="m",
+                    credentials=credentials,
+                    stream=stream,
+                    prompt_messages=[
+                        {"role": "system", "content": "Rules"},
+                        {
+                            "role": "user",
+                            "content": [{"type": "text", "data": "Original input"}],
+                        },
+                    ],
+                    model_parameters={"response_format": "JSON"},
+                    tools=None,
+                    stop=None,
+                    user_id="u",
+                )
+            ]
+            revision = int(
+                "".join(chunk.delta.message.get_text_content() for chunk in chunks)
+            )
+            usage = chunks[-1].delta.usage
+            assert usage is not None
+            assert usage.total_price == revision * 8
+            return revision
+
+        assert sorted(await asyncio.gather(run(stream=True), run(stream=False))) == [
+            1,
+            2,
+        ]
+    assert model.revision == 2
+    assert all(
+        "Rules" in prompt and prompt.endswith("Original input\n```JSON\n")
+        for prompt in prompts
+    )
+
+
+def test_prices_require_a_single_currency_for_nonzero_charges() -> None:
+    prompt = PriceInfo(
+        unit_price=Decimal(1), unit=Decimal(1), total_amount=Decimal(1), currency="EUR"
+    )
+    completion = prompt.model_copy(update={"currency": "USD"})
+    with pytest.raises(ValueError, match="currencies"):
+        Usage.from_prices(1, 1, prompt, completion, 0)
+    prompt.total_amount = Decimal(0)
+    assert Usage.from_prices(0, 1, prompt, completion, 0).currency == "USD"
+
+
+class CustomBounds(LargeLanguageModel):
     async def get_customizable_model_schema(
         self, model: str, credentials: dict
     ) -> dict:
@@ -102,7 +211,9 @@ async def test_declared_model_order_and_credential_template_overrides() -> None:
     }
     last = {**first, "model_properties": {"mode": "completion"}}
     model = CustomBounds.from_declarations([first, last])
-    assert [schema.model_properties["mode"] for schema in model.model_schemas] == [
+    assert [
+        schema.model_properties[ModelPropertyKey.MODE] for schema in model.model_schemas
+    ] == [
         "chat",
         "completion",
     ]
@@ -125,7 +236,7 @@ class CustomerModel(OpenAICompatibleLLM):
         return entity
 
     async def get_price(
-        self, *, model: str, credentials: dict, price_type: PriceType, tokens: int
+        self, model: str, credentials: dict, price_type: PriceType, tokens: int
     ) -> PriceInfo:
         assert model == "customer-model"
         rate = Decimal(credentials[price_type.value])

@@ -12,8 +12,15 @@ from pathlib import Path
 
 import pytest
 
-from dify_plugin_async import DifyPluginEnv, Session, ToolMessage
-from dify_plugin_async.session import BufferBudget, Frame
+from dify_plugin_async import (
+    DifyPluginEnv,
+    Session,
+    ToolInvocation,
+    ToolMessage,
+    ToolProviderType,
+)
+from dify_plugin_async.frames import Frame
+from dify_plugin_async.session import BufferBudget
 
 from .conftest import PLUGIN
 from .wire import call, receive, reply, results, send
@@ -78,6 +85,7 @@ async def reverse(
             "assert version('dify-plugin') == '0.11.1'\n" + entrypoint
         )
     executable = sys.executable if sdk == "async" else RELEASE_PYTHON
+    assert executable is not None
     child = await asyncio.create_subprocess_exec(
         executable,
         "-c",
@@ -94,17 +102,32 @@ async def reverse(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    completed = False
     try:
         assert (await receive(child))["name"] == "async_tool"
         while (frame := await receive(child))["event"] == "log":
             pass
         assert frame["event"] == "heartbeat"
         yield child
+        completed = True
     finally:
-        if child.returncode is None:
-            child.terminate()
-        _, stderr = await child.communicate()
-        assert child.returncode in {0, -signal.SIGTERM}, stderr.decode()
+        if child.returncode is None and sdk == "async":
+            assert child.stdin is not None
+            child.stdin.close()
+            try:
+                _, stderr = await asyncio.wait_for(child.communicate(), timeout=5)
+            except TimeoutError:
+                child.terminate()
+                _, stderr = await child.communicate()
+            if completed:
+                assert child.returncode == 0, stderr.decode()
+                assert stderr == b""
+        else:
+            if child.returncode is None:
+                child.terminate()
+            _, stderr = await child.communicate()
+            if completed:
+                assert child.returncode in {0, -signal.SIGTERM}, stderr.decode()
 
 
 async def invocation(
@@ -133,9 +156,9 @@ def remote_error(sid: str, request_id: str, message: str) -> dict:
     return frame
 
 
-def tool_call(method: str = "invoke_builtin_tool", **options: object) -> dict:
+def tool_call(provider_type: str = "builtin", **options: object) -> dict:
     return {
-        "method": method,
+        "provider_type": provider_type,
         "provider": "acme/search",
         "tool_name": "lookup",
         "parameters": {"query": "文档", "options": {"size": BIG}},
@@ -147,31 +170,23 @@ async def test_named_tool_provider_routing_and_credentials(
     reverse: asyncio.subprocess.Process,
 ) -> None:
     operations = [
-        (tool_call(), "builtin", "session-key"),
-        (tool_call("invoke_workflow_tool"), "workflow", "session-key"),
-        (tool_call("invoke_api_tool", provider="other"), "api", None),
-        (tool_call("invoke", provider_type="app"), "app", "session-key"),
-        (
-            tool_call("invoke", provider_type="dataset-retrieval", credential_id=""),
-            "dataset-retrieval",
-            "",
-        ),
-        (
-            tool_call("invoke", provider_type="mcp", credential_id="explicit"),
-            "mcp",
-            "explicit",
-        ),
+        (tool_call(), "session-key"),
+        (tool_call("workflow"), "session-key"),
+        (tool_call("api", provider="other"), None),
+        (tool_call(credential_id=None), "session-key"),
+        (tool_call(credential_id=""), ""),
+        (tool_call("mcp", credential_id="explicit"), "explicit"),
     ]
-    request = call("routing", tool_calls=[args for args, _, _ in operations])
+    request = call("routing", tool_calls=[args for args, _ in operations])
     request.update(
         app_id="app-id",
         context={"credentials": {"tool_credentials": {"acme/search": "session-key"}}},
     )
     await send(reverse, request)
-    for args, kind, credential_id in operations:
+    for args, credential_id in operations:
         rid, payload = await invocation(reverse, "routing", "tool")
         expected = {
-            "tool_type": kind,
+            "tool_type": args["provider_type"],
             "provider": args["provider"],
             "tool": "lookup",
             "tool_parameters": args["parameters"],
@@ -182,6 +197,58 @@ async def test_named_tool_provider_routing_and_credentials(
         assert payload == expected
         await send(reverse, reply("routing", rid))
     assert (await results(reverse, "routing"))["routing"] == [
+        {"type": "end", "data": {}}
+    ]
+
+
+@pytest.mark.parametrize("kind", ["app", "dataset-retrieval"])
+async def test_legacy_provider_types_preserve_the_daemon_rejection(
+    reverse: asyncio.subprocess.Process, kind: str
+) -> None:
+    await send(reverse, call("legacy", tool_calls=[tool_call(kind)]))
+    rid, payload = await invocation(reverse, "legacy", "tool")
+    assert payload["tool_type"] == kind
+    await send(reverse, remote_error("legacy", rid, "unsupported tool type"))
+    error, end = (await results(reverse, "legacy"))["legacy"]
+    assert error["type"] == "error"
+    assert error["data"]["message"] == "unsupported tool type"
+    assert end == {"type": "end", "data": {}}
+
+
+@pytest.mark.parametrize("sdk", ["async"])
+async def test_selected_tools_keep_separate_credentials_for_one_provider(
+    reverse: asyncio.subprocess.Process,
+) -> None:
+    selector = {
+        "dify_model_identity": "__dify__tool_selector__",
+        "provider_id": "acme/search",
+        "tool_name": "lookup",
+        "tool_description": "Search by topic",
+        "tool_configuration": {"topic": "文档"},
+        "tool_parameters": {},
+    }
+    credentials = [
+        "19a047d1-f39c-41c7-b21d-2b03abec0507",
+        "1255d646-0cf4-4940-9ef8-6f491170bff4",
+        "",
+    ]
+    selectors = [{**selector, "credential_id": key} for key in credentials]
+    request = call("selected", selectors=[*selectors, selector])
+    request["context"] = {
+        "credentials": {"tool_credentials": {"acme/search": "default"}}
+    }
+    await send(reverse, request)
+    for credential_id in [*credentials, "default"]:
+        rid, payload = await invocation(reverse, "selected", "tool")
+        assert payload == {
+            "tool_type": "builtin",
+            "provider": "acme/search",
+            "tool": "lookup",
+            "tool_parameters": {"topic": "文档"},
+            "credential_id": credential_id,
+        }
+        await send(reverse, reply("selected", rid))
+    assert (await results(reverse, "selected"))["selected"] == [
         {"type": "end", "data": {}}
     ]
 
@@ -233,7 +300,7 @@ async def test_named_tool_decodes_each_response(
     rid, payload = await invocation(reverse, "messages", "tool")
     assert "credential_id" not in payload
     assert "app_id" not in payload
-    messages = [
+    messages: list[dict] = [
         {"type": "text", "message": {"text": "片段"}, "meta": None},
         {
             "type": "json",
@@ -310,6 +377,47 @@ async def test_named_tool_decodes_each_response(
     assert end == {"type": "end", "data": {}}
 
 
+@pytest.mark.parametrize("sdk", ["async"])
+async def test_workflow_tool_file_requires_its_marker_and_metadata(
+    reverse: asyncio.subprocess.Process,
+) -> None:
+    workflow = call("files", tool_calls=[tool_call("workflow")])
+    file = {
+        "type": "file",
+        "message": {"file_marker": "file_marker"},
+        "meta": {
+            "file": {
+                "dify_model_identity": "__dify__file__",
+                "type": "document",
+                "filename": "报告.pdf",
+                "transfer_method": "remote_url",
+                "remote_url": "https://example.org/report.pdf",
+            }
+        },
+    }
+    for changes in (
+        {"type": "text"},
+        {"message": {"file_marker": "invalid"}},
+        {"message": {"file_marker": "file_marker", "text": "ambiguous"}},
+        {"meta": {"file": {}}},
+        {"meta": {"file": "invalid"}},
+    ):
+        await send(reverse, workflow)
+        rid, _ = await invocation(reverse, "files", "tool")
+        await send(reverse, reply("files", rid, file | changes), reply("files", rid))
+        error, end = (await results(reverse, "files"))["files"]
+        assert error["type"] == "error"
+        assert error["data"]["message"].startswith("Failed to parse response:")
+        assert end["type"] == "end"
+
+    await send(reverse, workflow)
+    rid, _ = await invocation(reverse, "files", "tool")
+    await send(reverse, reply("files", rid, file), reply("files", rid))
+    stream, end = (await results(reverse, "files"))["files"]
+    assert output(stream) == file
+    assert end["type"] == "end"
+
+
 async def test_named_tool_closes_before_next_call_in_the_same_session(
     reverse: asyncio.subprocess.Process,
 ) -> None:
@@ -317,7 +425,7 @@ async def test_named_tool_closes_before_next_call_in_the_same_session(
         reverse,
         call(
             "early",
-            tool_calls=[tool_call(), tool_call("invoke_api_tool")],
+            tool_calls=[tool_call(), tool_call("api")],
             first_only=True,
         ),
     )
@@ -394,31 +502,53 @@ async def test_named_tool_owns_its_reverse_iterator(
         return stream
 
     monkeypatch.setattr(session, "invoke", retain)
-    unused = await session.tool.invoke_api_tool("provider", "tool", {})
-    await unused.aclose()
+    request = ToolInvocation.model_validate(tool_call())
+    async with session.tool.stream(request):
+        pass
     assert not retained
     assert sent.empty()
 
     for cancel in (False, True):
-        stream = await session.tool.invoke_builtin_tool("provider", "tool", {})
-        first = asyncio.create_task(anext(stream))
-        rid = (await sent.get())["data"]["data"]["backwards_request_id"]
-        answer = reply("s", rid, {"type": "text", "message": {"text": "one"}})["data"]
-        if cancel:
-            first.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await first
-        else:
-            session.deliver(answer, 32)
-            session.deliver(answer, 32)
-            message = (await first).message
-            assert isinstance(message, ToolMessage.TextMessage)
-            assert message.text == "one"
-            assert budget.used == 32
-        await stream.aclose()
+        async with session.tool.stream(request) as stream:
+            first = asyncio.create_task(anext(stream))
+            rid = (await sent.get())["data"]["data"]["backwards_request_id"]
+            answer = reply("s", rid, {"type": "text", "message": {"text": "one"}})[
+                "data"
+            ]
+            if cancel:
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            else:
+                session.deliver(answer, 32)
+                session.deliver(answer, 32)
+                message = (await first).message
+                assert isinstance(message, ToolMessage.TextMessage)
+                assert message.text == "one"
+                assert budget.used == 32
         assert retained[-1].ag_frame is None
         session.deliver(answer, 32)
         assert budget.used == 0
+
+
+async def test_named_tool_handles_null_context_credentials_and_string_type() -> None:
+    request = ToolInvocation.model_validate(tool_call())
+    assert request.provider_type is ToolProviderType.BUILT_IN
+    for context in ({"credentials": None}, {"credentials": {"tool_credentials": None}}):
+        sent = asyncio.Queue()
+        session = Session(
+            Frame(event="request", session_id="s", data={}, context=context),
+            sent.put,
+            DifyPluginEnv(),
+            BufferBudget(1024),
+        )
+        async with session.tool.stream(request) as stream:
+            pending = asyncio.create_task(anext(stream, None))
+            outgoing = (await sent.get())["data"]["data"]
+            assert outgoing["request"]["tool_type"] == "builtin"
+            assert "credential_id" not in outgoing["request"]
+            session.deliver(reply("s", outgoing["backwards_request_id"])["data"], 16)
+            assert await pending is None
 
 
 def model_args(**options: object) -> dict:
@@ -438,6 +568,36 @@ def model_args(**options: object) -> dict:
         "stop": ["停止"],
         **options,
     }
+
+
+@pytest.mark.parametrize("sdk", ["async"])
+async def test_plugin_can_recover_from_invalid_reverse_requests_before_dispatch(
+    reverse: asyncio.subprocess.Process,
+) -> None:
+    invalid = {
+        "provider_type": "unknown-type",
+        "provider": "",
+        "tool_name": "",
+        "parameters": ["private"],
+        "credential_id": 123,
+        "extra": "private",
+    }
+    calls = [tool_call() | {field: value} for field, value in invalid.items()]
+    await send(reverse, call("s", tool_calls=[*calls, tool_call()], recover=True))
+    for field in invalid:
+        error = output((await receive(reverse))["data"])
+        assert error["error"] == "ValidationError"
+        assert field in error["message"]
+        assert "private" not in error["message"]
+    rid, _ = await invocation(reverse, "s", "tool")
+    await send(reverse, reply("s", rid))
+    assert (await results(reverse, "s"))["s"] == [{"type": "end", "data": {}}]
+
+    await send(reverse, call("s", model=model_args(prompt_messages=None), recover=True))
+    stream, end = (await results(reverse, "s"))["s"]
+    assert output(stream)["error"] == "ValidationError"
+    assert "prompt_messages" in output(stream)["message"]
+    assert end["type"] == "end"
 
 
 @pytest.mark.parametrize(
@@ -481,7 +641,7 @@ async def test_model_roundtrip(
         **({"structured_output_schema": {}} if structured else {}),
     }
     snapshot = {"state": [BIG, "你好"]}
-    first_delta = {
+    first_delta: dict = {
         "index": 0,
         "message": {
             "role": "assistant",
@@ -493,7 +653,7 @@ async def test_model_roundtrip(
         "usage": None,
         "finish_reason": None,
     }
-    last_delta = {
+    last_delta: dict = {
         "index": 1,
         "message": {
             "role": "assistant",
@@ -604,6 +764,7 @@ async def test_reverse_tools_accept_selected_tools_and_dictionary_schemas(
     }
     selector = {
         "provider_id": "provider",
+        "credential_id": "19a047d1-f39c-41c7-b21d-2b03abec0507",
         "tool_name": "lookup",
         "tool_description": "Search by topic",
         "tool_configuration": {"token": "private"},

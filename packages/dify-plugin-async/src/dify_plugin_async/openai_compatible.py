@@ -1,48 +1,57 @@
 import json
 from codecs import decode, getincrementaldecoder
-from collections.abc import AsyncGenerator, Awaitable, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from http import HTTPStatus
-from io import IncrementalNewlineDecoder
-from typing import Literal
-from urllib.parse import urljoin
+from io import IncrementalNewlineDecoder, StringIO
+from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx2
+from pydantic import JsonValue
 
-from .config import DifyPluginEnv
+from .code_block import completion_text
 from .errors import (
+    CredentialsValidateFailedError,
     InvokeAuthorizationError,
     InvokeBadRequestError,
     InvokeConnectionError,
     InvokeError,
     InvokeServerUnavailableError,
 )
-from .http import request_client, request_headers
+from .http import read_response, request_client, request_headers, response_charset
 from .messages import (
     ImagePromptMessageContent,
     PromptMessage,
     TextPromptMessageContent,
     ToolPromptMessage,
+    UserPromptMessage,
     VideoPromptMessageContent,
-    parse_prompt_message,
 )
 from .model import (
     AssistantMessage,
     Delta,
     LargeLanguageModel,
+    LLMRequest,
     LLMResult,
     LLMResultChunk,
 )
-from .model_schema import ModelSchema
-from .session import get_current_session
+from .model_schema import ModelSchema, numeric_parameter
+from .session import active_config
+from .tool_calls import (
+    CompletedToolCall,
+    ToolCallBuffer,
+    complete_tool_calls,
+    declared_tool_names,
+)
 from .tool_schema import PromptMessageTool
-from .usage import Usage, prompt_tokens, response_tokens
+from .usage import Usage, prompt_tokens, response_tokens, token_counts
 
-
-class CredentialsValidateFailedError(Exception):
-    """Dify's protocol error for a failed credential check."""
-
+_MAX_ERROR_BODY_BYTES = 64 * 1024
+MODEL_RESPONSE_LIMIT = "Model response exceeds the configured byte limit"
+_END_THOUGHT = "\n</think>"
 
 _HTTP_ERRORS: dict[type[InvokeError], tuple[type[Exception], ...]] = {
     InvokeBadRequestError: (httpx2.InvalidURL, httpx2.HTTPStatusError),
@@ -55,66 +64,169 @@ _HTTP_ERRORS: dict[type[InvokeError], tuple[type[Exception], ...]] = {
 }
 
 
-def _payload(
-    model: str,
-    credentials: dict,
-    prompt: dict,
-    parameters: dict,
-    tools: list[dict] | None,
-    stop: list[str] | None,
-    stream: bool,
-    user_id: str,
-) -> tuple[str, dict]:
-    data = {
-        **parameters,
+class OpenAIHTTPMixin:
+    @property
+    def _invoke_error_mapping(
+        self,
+    ) -> dict[type[InvokeError], tuple[type[Exception], ...]]:
+        return _HTTP_ERRORS.copy()
+
+
+type _ProviderObject = dict[str, JsonValue]
+
+
+def endpoint_url(path: str, credentials: dict[str, Any], *, default: str = "") -> str:
+    base = credentials.get("endpoint_url")
+    if base is None:
+        base = default
+    if not isinstance(base, str):
+        msg = "endpoint_url must be a string"
+        raise TypeError(msg)
+    clean = path.lstrip("/")
+    parts = urlsplit(base)
+    return urlunsplit(
+        parts._replace(
+            path=f"{parts.path.rstrip('/')}/{clean}",
+            query="" if clean == "rerank" else parts.query,
+            fragment="",
+        )
+    )
+
+
+def auth_headers(
+    credentials: dict[str, Any],
+    *,
+    base: Mapping[str, str] | None = None,
+    extra: Mapping[str, str] | None = None,
+    include_extra_headers: bool = False,
+) -> httpx2.Headers:
+    api_key = credentials.get("api_key")
+    if api_key is not None and not isinstance(api_key, str):
+        msg = "api_key must be a string"
+        raise TypeError(msg)
+    groups: list[Mapping[str, object]] = []
+    if base:
+        groups.append(base)
+    if include_extra_headers:
+        extra_headers = credentials.get("extra_headers")
+        if extra_headers is not None:
+            if not isinstance(extra_headers, Mapping):
+                msg = "extra_headers must be a mapping"
+                raise TypeError(msg)
+            groups.append(extra_headers)
+    if api_key:
+        groups.append({"Authorization": f"Bearer {api_key}"})
+    if extra:
+        groups.append(extra)
+    return request_headers(*groups)
+
+
+def _tool_spec(tool: Mapping[str, object] | PromptMessageTool) -> dict[str, Any]:
+    return PromptMessageTool.model_validate(tool).model_dump(mode="json")
+
+
+def _encode_tools(data: dict[str, Any], request: LLMRequest) -> None:
+    mode = request.credentials.get("function_calling_type")
+    tools, choice = request.tools, request.tool_choice
+    if choice is not None:
+        # Explicit selections from the daemon take priority over model defaults.
+        data.pop("tool_choice", None)
+        data.pop("function_call", None)
+        if choice.mode == "none":
+            # The model defaults may contain independent tool declarations.
+            data.pop("tools", None)
+            data.pop("functions", None)
+    if not tools or mode not in {"tool_call", "function_call"}:
+        if choice and choice.mode in {"required", "tool"}:
+            msg = "A required tool choice needs an enabled tool"
+            raise ValueError(msg)
+        return
+    if mode == "tool_call":
+        data["tools"] = [
+            {"type": "function", "function": _tool_spec(tool)} for tool in tools
+        ]
+        if choice is None:
+            data.setdefault("tool_choice", "auto")
+        elif choice.mode == "tool":
+            data["tool_choice"] = {
+                "type": "function",
+                "function": {"name": choice.name},
+            }
+        else:
+            data["tool_choice"] = choice.mode
+        return
+
+    data["functions"] = [_tool_spec(tool) for tool in tools]
+    if choice is None:
+        return
+    if choice.mode == "required":
+        if len(tools) > 1:
+            msg = "Legacy function_call cannot require a choice among multiple tools"
+            raise ValueError(msg)
+        data["function_call"] = {"name": tools[0].name}
+    elif choice.mode == "tool":
+        data["function_call"] = {"name": choice.name}
+    else:
+        data["function_call"] = choice.mode
+
+
+def _payload(request: LLMRequest, prompt: Mapping[str, object]) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        **request.model_parameters,
         **prompt,
-        "model": credentials.get("endpoint_model_name") or model,
-        "stream": stream,
+        "model": request.credentials.get("endpoint_model_name") or request.model,
+        "stream": request.stream,
     }
-    if isinstance(fmt := data.get("response_format"), str):
-        data["response_format"] = {"type": fmt}
+    fmt = data.get("response_format")
+    if fmt is None or (isinstance(fmt, str) and not fmt):
+        data.pop("response_format", None)
+    elif isinstance(fmt, str):
+        response_format: dict[str, object] = {"type": fmt}
+        data["response_format"] = response_format
         if fmt == "json_schema" and "json_schema" in data:
             schema = data.pop("json_schema")
             if isinstance(schema, str):
                 # Preserve malformed input so the provider can explain its rejection.
-                with suppress(json.JSONDecodeError):
+                with suppress(json.JSONDecodeError, RecursionError):
                     schema = json.loads(schema)
-            data["response_format"]["json_schema"] = schema
-    call_mode = credentials.get("function_calling_type", "no_call")
-    mode = credentials["mode"]
-    if mode == "chat":
-        path = "chat/completions"
-    elif mode == "completion":
-        path = "completions"
-    else:
-        msg = "Expected a chat or text completion request"
-        raise ValueError(msg)
-    if tools and call_mode == "tool_call":
-        data["tools"] = [{"type": "function", "function": tool} for tool in tools]
-        data.setdefault("tool_choice", "auto")
-    elif tools and call_mode == "function_call":
-        data["functions"] = tools
-    if stop:
-        data["stop"] = stop
-    if user_id:
-        data["user"] = user_id
-    return path, data
+            response_format["json_schema"] = schema
+    _encode_tools(data, request)
+    if request.stop:
+        data["stop"] = request.stop
+    if request.user_id:
+        data["user"] = request.user_id
+    return data
 
 
-async def _body(response: httpx2.Response) -> AsyncGenerator[bytes, None]:
-    session = get_current_session()
-    config = session.config if session else DifyPluginEnv()
-    size = 0
-    async for part in response.aiter_bytes():
-        size += len(part)
-        if size > config.MAX_MODEL_RESPONSE_BYTES:
-            msg = "Model response exceeds the configured byte limit"
-            raise ValueError(msg)
-        yield part
+async def iter_body(response: httpx2.Response) -> AsyncGenerator[bytes, None]:
+    remaining = active_config().MAX_MODEL_RESPONSE_BYTES
+    async with aclosing(response.aiter_bytes()) as chunks:
+        async for part in chunks:
+            remaining -= len(part)
+            if remaining < 0:
+                raise ValueError(MODEL_RESPONSE_LIMIT)
+            yield part
 
 
-def _model_object(payload: str, error_type: type[Exception] = ValueError) -> dict:
-    data = json.loads(payload)
+async def read_body_prefix(
+    response: httpx2.Response, limit: int = _MAX_ERROR_BODY_BYTES
+) -> bytes:
+    body = bytearray()
+    async with aclosing(response.aiter_bytes()) as chunks:
+        async for part in chunks:
+            body.extend(part[: limit - len(body)])
+            if len(body) >= limit:
+                break
+    return bytes(body)
+
+
+def _model_object(
+    payload: str, error_type: type[Exception] = ValueError
+) -> _ProviderObject:
+    try:
+        data = json.loads(payload)
+    except RecursionError as exc:
+        raise ValueError(str(exc)) from exc
     if not isinstance(data, dict):
         msg = "Expected a JSON object in the model response"
         raise error_type(msg)
@@ -124,96 +236,382 @@ def _model_object(payload: str, error_type: type[Exception] = ValueError) -> dic
     return data
 
 
+def _optional_text(data: _ProviderObject, key: str) -> str | None:
+    value = data.get(key)
+    if value is None or isinstance(value, str):
+        return value
+    msg = f"Invalid {key} in model response"
+    raise InvokeError(msg)
+
+
+def _primary_choice(choices: object) -> _ProviderObject | None:
+    if not isinstance(choices, list):
+        msg = "Invalid choices in model response"
+        raise InvokeError(msg)
+    for choice in choices:
+        if not isinstance(choice, dict):
+            msg = "Invalid choices in model response"
+            raise InvokeError(msg)
+        if "index" not in choice:
+            continue
+        index = choice["index"]
+        if type(index) is not int or index < 0:
+            msg = "Invalid choice index in model response"
+            raise InvokeError(msg)
+        if index == 0:
+            return choice
+    return choices[0] if choices and "index" not in choices[0] else None
+
+
+def _has_function_call(fn_call: Mapping[str, object]) -> bool:
+    call_id = fn_call.get("id")
+    if call_id is not None and (not isinstance(call_id, str) or bool(call_id)):
+        return True
+    name = fn_call.get("name")
+    if name is not None and (not isinstance(name, str) or bool(name.strip())):
+        return True
+    arguments = fn_call.get("arguments")
+    return bool(arguments) if isinstance(arguments, str) else arguments is not None
+
+
+def _finish_calls(
+    source: object,
+    call_mode: str | None,
+    reason: str | None,
+    *,
+    has_content: bool,
+    allow_empty: bool,
+) -> list[CompletedToolCall]:
+    default_id = "tool_call_id" if call_mode == "function_call" else None
+    calls: list[CompletedToolCall] = []
+    if reason != "length":
+        if isinstance(source, ToolCallBuffer):
+            calls = source.complete(default_id=default_id)
+        elif isinstance(source, list):
+            calls = complete_tool_calls(source, default_id=default_id)
+
+    saw_calls = (
+        source.saw_pieces
+        if isinstance(source, ToolCallBuffer)
+        else source is not None and source != []
+    )
+    if not (calls or has_content) and (saw_calls or not allow_empty):
+        msg = "Model response has neither content nor tool calls"
+        raise InvokeError(msg)
+    return calls
+
+
+def _output_calls(calls: list[CompletedToolCall]) -> list[CompletedToolCall]:
+    # Keep synthetic IDs out of provider token estimates.
+    return [
+        call if "id" in call else {**call, "id": f"chatcmpl-tool-{uuid4().hex}"}
+        for call in calls
+    ]
+
+
+def _raw_calls(source: Mapping[str, object], call_mode: object) -> object:
+    if call_mode == "tool_call":
+        return source.get("tool_calls")
+    if (
+        call_mode == "function_call"
+        and (fn_call := source.get("function_call")) is not None
+    ):
+        if not isinstance(fn_call, dict):
+            return fn_call
+        if _has_function_call(fn_call):
+            return [{"index": 0, "id": fn_call.get("id"), "function": fn_call}]
+    return None
+
+
+def _reasoning(message: Mapping[str, object]) -> str:
+    thought = message.get("reasoning_content") or message.get("reasoning")
+    return thought if isinstance(thought, str) else ""
+
+
+def _with_reasoning(
+    content: object, thought: str, *, thinking: bool = False, finish: bool = True
+) -> tuple[object, bool]:
+    prefix = ""
+    if thought:
+        prefix = ("" if thinking else "<think>\n") + thought
+        thinking = True
+    if thinking and (content or finish):
+        prefix += _END_THOUGHT
+        thinking = False
+    if content is None:
+        content = ""
+    if prefix:
+        if isinstance(content, list):
+            content = [{"type": "text", "data": prefix}, *content]
+        elif isinstance(content, str):
+            content = prefix + content
+    return content, thinking
+
+
+def _provider_usage(raw: object) -> _ProviderObject:
+    if not isinstance(raw, dict):
+        return {}
+    # Keep billing details and prevent invalid counts from replacing valid ones.
+    counts = token_counts(raw)
+    return {
+        key: value
+        for key, value in raw.items()
+        if value is not None
+        and (key in counts or key not in {"prompt_tokens", "completion_tokens"})
+    }
+
+
+@dataclass(slots=True)
+class _Stream:
+    model: str
+    call_mode: str | None
+    tool_calls: ToolCallBuffer
+    usage: _ProviderObject = field(default_factory=dict)
+    output: StringIO = field(default_factory=StringIO)
+    fingerprint: str | None = None
+    reason: str | None = None
+    index: int = 0
+    done: bool = False
+    saw_choices: bool = False
+    has_content: bool = False
+    thinking: bool = False
+
+    def _chunk(self, message: AssistantMessage) -> LLMResultChunk:
+        self.has_content |= bool(message.content)
+        self.output.write(message.get_text_content())
+        chunk = LLMResultChunk(
+            model=self.model, delta=Delta(index=self.index, message=message)
+        )
+        self.index += 1
+        return chunk
+
+    def feed(self, data: _ProviderObject | Literal["[DONE]"]) -> LLMResultChunk | None:
+        if data == "[DONE]":
+            self.done = True
+            return None
+        if error := data.get("error"):
+            raise InvokeError(str(error))
+        if (usage := data.get("usage")) is not None:
+            self.usage.update(_provider_usage(usage))
+        self.fingerprint = (
+            _optional_text(data, "system_fingerprint") or self.fingerprint
+        )
+        choices = data.get("choices")
+        if choices is None or choices == []:
+            return None
+        self.saw_choices = True
+        if (choice := _primary_choice(choices)) is None:
+            return None
+
+        # The SDK counts both a selected choice and any emitted message.
+        self.index += 1
+        if self.reason != "length":
+            self.reason = _optional_text(choice, "finish_reason") or self.reason
+        raw_delta = choice.get("delta")
+        if isinstance(raw_delta, dict):
+            delta = raw_delta
+            raw_content = delta.get("content")
+        else:
+            delta = {}
+            raw_content = choice.get("text")
+        accepted_calls = self.tool_calls.add(_raw_calls(delta, self.call_mode))
+        content, self.thinking = _with_reasoning(
+            raw_content if isinstance(raw_content, str | list) and raw_content else "",
+            _reasoning(delta),
+            thinking=self.thinking,
+            finish=accepted_calls,
+        )
+        opaque_body = delta.get("opaque_body")
+        if not content and opaque_body is None:
+            return None
+        return self._chunk(
+            AssistantMessage.model_validate({
+                "content": content,
+                "opaque_body": opaque_body,
+            })
+        )
+
+    def finish(self) -> tuple[LLMResultChunk | None, list[CompletedToolCall]]:
+        if not (self.done or self.reason):
+            msg = "Stream ended before the model finished"
+            raise InvokeError(msg)
+        if self.saw_choices and not self.index:
+            msg = "Model stream contains no choice with index 0"
+            raise InvokeError(msg)
+        tail = (
+            self._chunk(AssistantMessage(content=_END_THOUGHT))
+            if self.thinking
+            else None
+        )
+        calls = _finish_calls(
+            self.tool_calls,
+            self.call_mode,
+            self.reason,
+            has_content=self.has_content,
+            allow_empty=True,
+        )
+        return tail, calls
+
+
+def _text_encoding(response: httpx2.Response) -> str:
+    return response_charset(response) or "utf-8"
+
+
 async def _text(response: httpx2.Response) -> str:
-    async with aclosing(_body(response)) as body:
-        raw = b"".join([part async for part in body])
-    return raw.decode(response.encoding or "utf-8").removeprefix("\ufeff")
+    raw = await read_response(
+        response, active_config().MAX_MODEL_RESPONSE_BYTES, MODEL_RESPONSE_LIMIT
+    )
+    return raw.decode(_text_encoding(response), errors="replace").removeprefix("\ufeff")
 
 
 async def _records(
     response: httpx2.Response, delimiter: str
 ) -> AsyncGenerator[str, None]:
+    delimiter = decode(delimiter, "unicode_escape")
+    delimiter = delimiter.replace("\r\n", "\n").replace("\r", "\n")
     if not delimiter:
         msg = "Stream delimiter must not be empty"
         raise ValueError(msg)
-    delimiter = decode(delimiter, "unicode_escape")
-    delimiter = delimiter.replace("\r\n", "\n").replace("\r", "\n")
     newline = IncrementalNewlineDecoder(
-        getincrementaldecoder(response.encoding or "utf-8")(), translate=True
+        getincrementaldecoder(_text_encoding(response))("replace"), translate=True
     )
-    pending = ""
+    pending = StringIO()
+    tail = ""
+    keep = len(delimiter) - 1
     first = True
-    async with aclosing(_body(response)) as body:
+    async with aclosing(iter_body(response)) as body:
         async for part in body:
             text = newline.decode(part)
-            if first and text:
+            if not text:
+                continue
+            if first:
                 text = text.removeprefix("\ufeff")
                 first = False
-            pending += text
-            while delimiter in pending:
-                record, _, pending = pending.partition(delimiter)
-                yield record
-    pending += newline.decode(b"", final=True)
-    for record in pending.split(delimiter):
+            text = tail + text
+            start = 0
+            while (end := text.find(delimiter, start)) >= 0:
+                piece = text[start:end]
+                if pending.tell():
+                    pending.write(piece)
+                    piece = pending.getvalue()
+                    pending = StringIO()
+                yield piece
+                start = end + len(delimiter)
+            # Only a partial delimiter can overlap the next chunk.
+            split = max(start, len(text) - keep)
+            pending.write(text[start:split])
+            tail = text[split:]
+    final = newline.decode(b"", final=True)
+    pending.write(tail)
+    pending.write(final.removeprefix("\ufeff") if first else final)
+    for record in pending.getvalue().split(delimiter):
         if record:
             yield record
 
 
-def _event(record: str, *, sse: bool) -> dict | Literal["[DONE]"] | None:
+def _event(record: str, *, sse: bool) -> _ProviderObject | Literal["[DONE]"] | None:
     record = record.strip()
-    if record and not record.startswith(("{", "[")):
-        data_lines = []
-        with_continuation = []
-        for line in record.split("\n"):
-            field, _, value = line.partition(":")
-            if field == "data":
-                value = value.removeprefix(" ")
-                data_lines.append(value)
-                with_continuation.append(value)
-            elif field in {"", "id", "event", "retry"}:
-                sse = True
-            elif data_lines:
-                with_continuation.append(line)
-        if not data_lines and not sse:
-            msg = "Invalid JSON in the model stream"
-            raise ValueError(msg)
-        if data_lines != with_continuation:
-            # Some endpoints prefix only the first line of a formatted JSON object.
-            try:
-                return _model_object("\n".join(with_continuation))
-            except json.JSONDecodeError:
-                pass  # A conforming SSE consumer ignores unknown fields.
-        record = "\n".join(data_lines).strip()
-    if record == "[DONE]":
+    if not record:
+        return None
+    if record.startswith(("{", "[")):
+        return "[DONE]" if record == "[DONE]" else _model_object(record)
+
+    data_lines = []
+    with_continuation = []
+    for line in record.split("\n"):
+        field, sep, value = line.partition(":")
+        if sep and field == "data":
+            value = value.removeprefix(" ")
+            data_lines.append(value)
+            with_continuation.append(value)
+        elif sep and field in {"", "id", "event", "retry"}:
+            sse = True
+        elif data_lines:
+            with_continuation.append(line)
+    if not data_lines and not sse:
+        msg = "Invalid JSON in the model stream"
+        raise ValueError(msg)
+    payload = "\n".join(data_lines).strip()
+    if payload == "[DONE]":
         return "[DONE]"
-    return _model_object(record) if record else None
+    if not payload:
+        # A formatted object can also start on the line after a bare data prefix.
+        payload = "\n".join(with_continuation).strip()
+        return _model_object(payload) if payload.startswith("{") else None
+    try:
+        return _model_object(payload)
+    except json.JSONDecodeError:
+        if data_lines == with_continuation:
+            raise
+        # Some endpoints prefix only the first line of a formatted JSON object.
+        return _model_object("\n".join(with_continuation))
+
+
+async def _events(
+    response: httpx2.Response, credentials: dict[str, Any], *, validating: bool = False
+) -> AsyncGenerator[_ProviderObject | Literal["[DONE]"], None]:
+    delimiter = credentials.get("stream_mode_delimiter") or "\n\n"
+    media_type = response.headers.get("content-type", "").partition(";")[0]
+    sse = media_type.strip().lower() == "text/event-stream"
+    async with aclosing(_records(response, delimiter)) as records:
+        async for record in records:
+            try:
+                data = _event(record, sse=sse)
+            except ValueError as exc:
+                if validating:
+                    raise
+                msg = "Invalid JSON in the model response stream"
+                raise InvokeError(msg) from exc
+            if data is not None:
+                yield data
+                if data == "[DONE]":
+                    return
+
+
+async def _validate_response(
+    response: httpx2.Response, credentials: dict[str, Any], *, stream: bool
+) -> None:
+    if not stream:
+        record = _model_object(await _text(response), CredentialsValidateFailedError)
+        expected = (
+            "chat.completion"
+            if credentials.get("mode") == "chat"
+            else "text_completion"
+        )
+        returned = record.get("object", "")
+        if not isinstance(returned, str) or returned not in {"", expected}:
+            msg = f"Expected a {expected} credential response"
+            raise CredentialsValidateFailedError(msg)
+        return
+    async with aclosing(_events(response, credentials, validating=True)) as events:
+        async for data in events:
+            if data != "[DONE]" and data.get("error") is not None:
+                msg = "Provider returned an error in the model response"
+                raise CredentialsValidateFailedError(msg)
 
 
 @asynccontextmanager
 async def _response(
     path: str,
-    payload: dict,
-    credentials: dict,
+    payload: dict[str, Any],
+    credentials: dict[str, Any],
     error_type: type[Exception] = InvokeError,
 ) -> AsyncGenerator[httpx2.Response, None]:
-    url = urljoin(credentials["endpoint_url"].rstrip("/") + "/", path)
-    api_key = credentials.get("api_key")
+    url = endpoint_url(path, credentials)
     try:
-        headers = request_headers(
-            {"Accept-Charset": "utf-8"},
-            credentials.get("extra_headers") or {},
-            {"Authorization": "Bearer " + api_key} if api_key else {},
+        headers = auth_headers(
+            credentials,
+            base={"Accept-Charset": "utf-8"},
+            include_extra_headers=True,
         )
-    except (ValueError, TypeError) as exc:
+    except (TypeError, ValueError) as exc:
         if error_type is CredentialsValidateFailedError:
             raise
         raise InvokeAuthorizationError from exc
-    session = get_current_session()
-    config = session.config if session else DifyPluginEnv()
     read_timeout = (
         300
         if error_type is CredentialsValidateFailedError
-        else config.MAX_REQUEST_TIMEOUT
+        else active_config().MAX_REQUEST_TIMEOUT
     )
     async with (
         request_client(target_url=url) as client,
@@ -228,7 +626,10 @@ async def _response(
         status = response.status_code
         if status != HTTPStatus.OK:
             if error_type is InvokeError:
-                body = await _text(response)
+                raw = await read_body_prefix(response)
+                body = raw.decode(
+                    _text_encoding(response), errors="replace"
+                ).removeprefix("\ufeff")
                 msg = f"API request failed with status code {status}: {body}"
                 raise InvokeError(msg)
             msg = f"Model endpoint returned HTTP {status}"
@@ -236,11 +637,11 @@ async def _response(
         yield response
 
 
-class OpenAICompatibleLLM(LargeLanguageModel):
+class OpenAICompatibleLLM(OpenAIHTTPMixin, LargeLanguageModel):
     """An async provider for the chat/completions and completions endpoints."""
 
     async def get_customizable_model_schema(
-        self, model: str, credentials: dict
+        self, model: str, credentials: dict[str, Any]
     ) -> ModelSchema:
         mode = credentials.get("mode")
         if mode not in {"chat", "completion"}:
@@ -262,69 +663,46 @@ class OpenAICompatibleLLM(LargeLanguageModel):
             )
             if enabled
         ]
-        rules = []
-        for name, zh_label, default, low, high, en_help, zh_help in (
-            (
+        rules = [
+            numeric_parameter(
                 "temperature",
-                "温度",
-                0.7,
-                0,
-                2,
                 "Higher values make sampling more random.",
                 "增大该值会提高采样的随机性。",
+                default=float(credentials.get("temperature", 0.7)),
+                max=2,
+                precision=2,
             ),
-            (
+            numeric_parameter(
                 "top_p",
-                "Top P",
-                1,
-                0,
-                1,
                 "Sample from tokens up to this cumulative probability.",
                 "从累积概率达到该阈值的候选词元中采样。",
+                default=float(credentials.get("top_p", 1)),
+                precision=2,
             ),
-            (
+            numeric_parameter(
                 "frequency_penalty",
-                "频率惩罚",
-                0,
-                -2,
-                2,
                 "Penalize tokens according to how often they have appeared.",
                 "根据词元已出现的次数施加惩罚。",
+                default=float(credentials.get("frequency_penalty", 0)),
+                min=-2,
+                max=2,
             ),
-            (
+            numeric_parameter(
                 "presence_penalty",
-                "存在惩罚",
-                0,
-                -2,
-                2,
                 "Penalize tokens that have already appeared.",
                 "对已经出现过的词元施加惩罚。",
+                default=float(credentials.get("presence_penalty", 0)),
+                min=-2,
+                max=2,
             ),
-        ):
-            rule = {
-                "name": name,
-                "label": {"en_US": name.replace("_", " ").title(), "zh_Hans": zh_label},
-                "type": "float",
-                "help": {"en_US": en_help, "zh_Hans": zh_help},
-                "default": float(credentials.get(name, default)),
-                "min": low,
-                "max": high,
-            }
-            if name in {"temperature", "top_p"}:
-                rule["precision"] = 2
-            rules.append(rule)
-        rules.append({
-            "name": "max_tokens",
-            "label": {"en_US": "Max Tokens", "zh_Hans": "最大标记"},
-            "help": {
-                "en_US": "Maximum number of tokens to generate.",
-                "zh_Hans": "最多可生成的词元数。",
-            },
-            "type": "int",
-            "default": 512,
-            "min": 1,
-            "max": int(credentials.get("max_tokens_to_sample", 4096)),
-        })
+            numeric_parameter(
+                "max_tokens",
+                "Maximum number of tokens to generate.",
+                "最多可生成的词元数。",
+                default=512,
+                max=int(credentials.get("max_tokens_to_sample", 4096)),
+            ),
+        ]
         return ModelSchema.model_validate({
             "model": model,
             "model_type": "llm",
@@ -347,26 +725,24 @@ class OpenAICompatibleLLM(LargeLanguageModel):
     async def _response_usage(
         self,
         model: str,
-        credentials: dict,
-        payload: dict,
-        counts: dict,
-        text: str | list[dict] | None,
-        calls: list[dict],
+        credentials: dict[str, Any],
+        payload: dict[str, Any],
+        usage: _ProviderObject,
+        text: str,
+        calls: list[CompletedToolCall],
     ) -> Usage:
         prompt, completion = await response_tokens(
-            payload, counts, text, calls, credentials.get("function_calling_type")
+            payload,
+            token_counts(usage),
+            text,
+            calls,
+            credentials.get("function_calling_type"),
         )
         return await self._calc_response_usage(model, credentials, prompt, completion)
 
-    @property
-    def _invoke_error_mapping(
-        self,
-    ) -> dict[type[InvokeError], tuple[type[Exception], ...]]:
-        return _HTTP_ERRORS.copy()
-
     def _convert_prompt_message_to_dict(
-        self, message: PromptMessage, credentials: dict | None = None
-    ) -> dict:
+        self, message: PromptMessage, credentials: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         call_mode = (credentials or {}).get("function_calling_type", "no_call")
         content = message.content
         if isinstance(content, list):
@@ -386,11 +762,11 @@ class OpenAICompatibleLLM(LargeLanguageModel):
                     })
                 elif message.role != "user":
                     # A provider may encode its own audio or document fields.
-                    blocks.append(part)
+                    blocks.append(part.model_dump(mode="json"))
             content = blocks
         elif content is None and message.role == "user":
             content = []
-        result: dict = {"role": message.role.value, "content": content}
+        result: dict[str, Any] = {"role": message.role.value, "content": content}
         if isinstance(message, ToolPromptMessage):
             if call_mode == "tool_call":
                 result["tool_call_id"] = message.tool_call_id
@@ -414,66 +790,64 @@ class OpenAICompatibleLLM(LargeLanguageModel):
     async def get_num_tokens(
         self,
         model: str,
-        credentials: dict,
-        prompt_messages: Sequence[dict | PromptMessage],
-        tools: Sequence[dict | PromptMessageTool] | None = None,
+        credentials: dict[str, Any],
+        prompt_messages: Sequence[Mapping[str, object] | PromptMessage],
+        tools: Sequence[Mapping[str, object] | PromptMessageTool] | None = None,
     ) -> int:
-        del model
-        if credentials.get("mode") == "completion":
-            payload = {
-                "prompt": parse_prompt_message(prompt_messages[0]).get_text_content()
-            }
+        request = self._prepared_request(
+            purpose="count",
+            model=model,
+            credentials=credentials,
+            model_parameters={},
+            prompt_messages=prompt_messages,
+            tools=tools,
+        )
+        messages = request.prompt_messages
+        if request.credentials.get("mode") == "completion":
+            payload = {"prompt": messages[0].get_text_content() if messages else ""}
         else:
             payload = {
                 "messages": [
-                    self._convert_prompt_message_to_dict(
-                        parse_prompt_message(msg), credentials
-                    )
-                    for msg in prompt_messages
+                    self._convert_prompt_message_to_dict(message, request.credentials)
+                    for message in messages
                 ]
             }
-        tool_specs = (
-            [
-                PromptMessageTool.model_validate(tool).model_dump(mode="json")
-                for tool in tools
-            ]
-            if tools is not None
-            else None
+        return await prompt_tokens(
+            payload, [_tool_spec(tool) for tool in request.tools or ()]
         )
-        return await prompt_tokens(payload, tool_specs)
 
-    async def validate_credentials(self, model: str, credentials: dict) -> None:
-        stream = credentials.get("stream_mode_auth") == "use"
-        params = {
-            "max_tokens": credentials.get("validate_credentials_max_tokens")
-            or (10 if stream else 5)
-        }
+    def _encode_ping(self, ping: LLMRequest) -> tuple[str, dict[str, Any]]:
+        if ping.credentials.get("stream_mode_auth") == "use":
+            ping.stream = True
+        ping.model_parameters.setdefault(
+            "max_tokens",
+            ping.credentials.get("validate_credentials_max_tokens")
+            or (10 if ping.stream else 5),
+        )
+        path, payload = self._encode_request(ping)
+        if not ping.stream:
+            del payload["stream"]
+        return path, payload
+
+    async def validate_credentials(
+        self, model: str, credentials: dict[str, Any]
+    ) -> None:
         try:
-            path, payload = _payload(
-                model,
-                credentials,
-                {"messages": [{"role": "user", "content": "ping"}]}
-                if credentials["mode"] == "chat"
-                else {"prompt": "ping"},
-                params,
-                None,
-                None,
-                stream,
-                "",
+            ping = self._prepared_request(
+                purpose="validate",
+                model=model,
+                credentials=credentials,
+                prompt_messages=[UserPromptMessage(content="ping")],
+                model_parameters={},
+                stream=False,
             )
-            if not stream:
-                del payload["stream"]
+            path, payload = self._encode_ping(ping)
             async with _response(
-                path, payload, credentials, CredentialsValidateFailedError
+                path, payload, ping.credentials, CredentialsValidateFailedError
             ) as response:
-                record = (
-                    None
-                    if stream
-                    else _model_object(
-                        await _text(response), CredentialsValidateFailedError
-                    )
-                )
+                await _validate_response(response, ping.credentials, stream=ping.stream)
         except (
+            AttributeError,
             httpx2.HTTPError,
             httpx2.InvalidURL,
             OSError,
@@ -483,288 +857,121 @@ class OpenAICompatibleLLM(LargeLanguageModel):
         ):
             msg = "Could not validate model credentials"
             raise CredentialsValidateFailedError(msg) from None
-        if record is not None:
-            expected = (
-                "chat.completion"
-                if credentials["mode"] == "chat"
-                else "text_completion"
-            )
-            returned = record.get("object", "")
-            if not isinstance(returned, str) or returned not in {"", expected}:
-                msg = f"Expected a {expected} credential response"
-                raise CredentialsValidateFailedError(msg)
 
-    def _invoke(
-        self,
-        model: str,
-        credentials: dict,
-        prompt_messages: list[PromptMessage],
-        model_parameters: dict,
-        tools: list[PromptMessageTool] | None = None,
-        stop: list[str] | None = None,
-        stream: bool = True,
-        user: str | None = None,
-    ) -> (
-        AsyncGenerator[LLMResultChunk, None]
-        | Awaitable[LLMResult | AsyncGenerator[LLMResultChunk, None]]
-    ):
-        if credentials["mode"] == "chat":
+    def _encode_request(self, request: LLMRequest) -> tuple[str, dict[str, Any]]:
+        credentials = request.credentials
+        mode = credentials.get("mode")
+        if mode == "chat":
+            path = "chat/completions"
             prompt = {
                 "messages": [
-                    self._convert_prompt_message_to_dict(message, credentials)
-                    for message in prompt_messages
+                    encoded
+                    for message in request.prompt_messages
+                    if (
+                        encoded := self._convert_prompt_message_to_dict(
+                            message, credentials
+                        )
+                    ).get("role")
                 ]
             }
-        elif prompt_messages and credentials["mode"] == "completion":
-            first = prompt_messages[0]
-            if isinstance(first.content, list):
-                if any(
-                    not isinstance(part, TextPromptMessageContent)
-                    for part in first.content
-                ):
-                    msg = "Completion mode requires text input"
-                    raise ValueError(msg)
-                prompt = {"prompt": first.get_text_content()}
-            else:
-                prompt = {"prompt": first.content}
+        elif mode == "completion" and request.prompt_messages:
+            path = "completions"
+            prompt = {"prompt": completion_text(request.prompt_messages[0])}
         else:
             msg = "Expected a chat or text completion request"
             raise ValueError(msg)
-        path, payload = _payload(
-            model,
-            credentials,
-            prompt,
-            model_parameters,
-            [tool.model_dump(mode="json") for tool in tools]
-            if tools is not None
-            else None,
-            stop,
-            stream,
-            user or "",
-        )
-        if stream:
-            return self._stream(path, model, credentials, payload)
-        return self._result(path, model, credentials, payload)
+        return path, _payload(request, prompt)
+
+    async def _invoke(
+        self, request: LLMRequest
+    ) -> LLMResult | AsyncGenerator[LLMResultChunk, None]:
+        path, payload = self._encode_request(request)
+        if request.stream:
+            return self._stream(path, request, payload)
+        return await self._result(path, request, payload)
 
     async def _result(
-        self, path: str, model: str, credentials: dict, payload: dict
+        self, path: str, request: LLMRequest, payload: dict[str, Any]
     ) -> LLMResult:
-        call_mode = credentials.get("function_calling_type")
+        credentials = request.credentials
         async with _response(path, payload, credentials) as response:
             record = _model_object(await _text(response))
-            if not record.get("choices") and (error := record.get("error")):
-                raise InvokeError(str(error))
-            choice = record["choices"][0]
-            message = (
-                choice.get("message", {})
-                if credentials["mode"] == "chat"
-                else {"content": choice["text"]}
-            )
-            calls = message.get("tool_calls") if call_mode == "tool_call" else []
-            if call_mode == "function_call" and isinstance(
-                function := message.get("function_call"), dict
-            ):
-                calls = [{"id": function.get("id"), "function": function}]
-            completed = _complete_calls(calls or [])
-            if not completed and (
-                "content" not in message or (calls and not message["content"])
-            ):
-                msg = "Model response has neither content nor tool calls"
-                raise InvokeError(msg)
-            assistant = AssistantMessage.model_validate({
-                "content": message.get("content") or "",
-                "tool_calls": completed,
-                "opaque_body": message.get("opaque_body"),
-            })
-            return LLMResult(
-                model=record.get("model") or model,
-                system_fingerprint=record.get("system_fingerprint"),
-                message=assistant,
-                usage=await self._response_usage(
-                    model,
-                    credentials,
-                    payload,
-                    record.get("usage") or {},
-                    assistant.get_text_content(),
-                    completed,
-                ),
-            )
-
-    async def _stream(
-        self,
-        path: str,
-        model: str,
-        credentials: dict,
-        payload: dict,
-    ) -> AsyncGenerator[LLMResultChunk, None]:
-        finished = False
-        reason = None
-        counts: dict = {}
-        fingerprint = None
-        calls: dict[int, dict] = {}
-        slots: dict[str, int] = {}
-        next_slot = 0
-        mode = credentials.get("function_calling_type")
-        output: list[str] = []
-        chunk_index = 0
-        thinking = False
-        async with (
-            _response(path, payload, credentials) as response,
-            aclosing(
-                _records(response, credentials.get("stream_mode_delimiter", "\n\n"))
-            ) as records,
-        ):
-            sse = (
-                response.headers.get("content-type", "").split(";")[0].strip().lower()
-                == "text/event-stream"
-            )
-            async for record in records:
-                try:
-                    data = _event(record, sse=sse)
-                except ValueError as exc:
-                    msg = "Invalid JSON in the model response stream"
-                    raise InvokeError(msg) from exc
-                if data is None:
-                    continue
-                if data == "[DONE]":
-                    finished = True
-                    break
-                if error := data.get("error"):
-                    raise InvokeError(str(error))
-                counts.update({
-                    k: v for k, v in (data.get("usage") or {}).items() if v is not None
-                })
-                fingerprint = data.get("system_fingerprint") or fingerprint
-                if not data.get("choices"):
-                    continue
-                chunk_index += 1
-                choice = data["choices"][0]
-                reason = choice.get("finish_reason") or reason
-                delta = choice.get("delta") or {}
-                pieces: list[dict] = (
-                    (delta.get("tool_calls") or []) if mode == "tool_call" else []
-                )
-                if mode == "function_call" and delta.get("function_call"):
-                    pieces = [{"index": 0, "function": delta["function_call"]}]
-                for position, piece in enumerate(pieces):
-                    if not isinstance(piece, dict):
-                        continue
-                    call_id = piece.get("id")
-                    if call_id is not None and not isinstance(call_id, str):
-                        continue
-                    index = piece.get("index")
-                    if index is None:
-                        index = slots.get(call_id, position) if call_id else position
-                        if (
-                            call_id
-                            and index in calls
-                            and calls[index]["id"] not in {"", call_id}
-                        ):
-                            index = next_slot
-                    next_slot = max(next_slot, index + 1)
-                    call = calls.setdefault(index, {"id": ""})
-                    if piece.get("type"):
-                        call["type"] = piece["type"]
-                    if call_id:
-                        call["id"] = call_id
-                        slots[call_id] = index
-                    function = piece.get("function")
-                    if not isinstance(function, dict):
-                        continue
-                    current = call.setdefault("function", {"name": "", "arguments": ""})
-                    if function.get("name"):
-                        current["name"] = function["name"]
-                    if (part := function.get("arguments")) is not None:
-                        if isinstance(part, str) and current["arguments"] is not None:
-                            current["arguments"] += part
-                        else:
-                            current["arguments"] = None
-                content = delta.get("content") or choice.get("text") or ""
-                thought = delta.get("reasoning_content") or delta.get("reasoning")
-                prefix = ""
-                if thought:
-                    prefix = ("" if thinking else "<think>\n") + thought
-                    thinking = True
-                if thinking and (content or pieces):
-                    prefix += "\n</think>"
-                    thinking = False
-                content = prefix + content
-                if content:
-                    output.append(content)
-                    yield LLMResultChunk(
-                        model=model,
-                        delta=Delta(
-                            index=chunk_index,
-                            message=AssistantMessage(content=content),
-                        ),
-                    )
-                    chunk_index += 1
-        if not (finished or reason):
-            msg = "Stream ended before the model finished"
+        choices = record.get("choices")
+        if not choices and (error := record.get("error")):
+            raise InvokeError(str(error))
+        if (choice := _primary_choice(choices)) is None:
+            msg = "Model response contains invalid choices"
             raise InvokeError(msg)
-        if thinking:
-            output.append("\n</think>")
-            yield LLMResultChunk(
-                model=model,
-                delta=Delta(
-                    index=chunk_index, message=AssistantMessage(content=output[-1])
-                ),
-            )
-            chunk_index += 1
-        ordered = _complete_calls([calls[index] for index in sorted(calls)])
-        if calls and not (ordered or output):
-            msg = "Model response has neither content nor tool calls"
-            raise ValueError(msg)
-        yield LLMResultChunk(
-            model=model,
-            system_fingerprint=fingerprint,
-            delta=Delta(
-                index=chunk_index,
-                message=AssistantMessage.model_validate({
-                    "content": "",
-                    "tool_calls": ordered,
-                }),
-                finish_reason=reason,
-                usage=await self._response_usage(
-                    model, credentials, payload, counts, "".join(output), ordered
-                ),
+        raw_message = (
+            choice.get("message")
+            if credentials.get("mode") == "chat"
+            else {"content": choice["text"]}
+        )
+        message = raw_message if isinstance(raw_message, dict) else {}
+        content, _ = _with_reasoning(message.get("content"), _reasoning(message))
+        call_mode = credentials.get("function_calling_type")
+        calls = _finish_calls(
+            _raw_calls(message, call_mode),
+            call_mode,
+            _optional_text(choice, "finish_reason"),
+            has_content=bool(content),
+            allow_empty="content" in message or message.get("opaque_body") is not None,
+        )
+        assistant = AssistantMessage.model_validate({
+            "content": content,
+            "tool_calls": _output_calls(calls),
+            "opaque_body": message.get("opaque_body"),
+        })
+        return LLMResult(
+            model=_optional_text(record, "model") or request.model,
+            system_fingerprint=_optional_text(record, "system_fingerprint"),
+            message=assistant,
+            usage=await self._response_usage(
+                request.model,
+                credentials,
+                payload,
+                _provider_usage(record.get("usage")),
+                assistant.get_text_content(),
+                calls,
             ),
         )
 
-
-def _complete_calls(calls: list[dict]) -> list[dict]:
-    seen = set()
-    completed = []
-    for call in calls:
-        if not isinstance(call, dict) or call.get("type", "function") != "function":
-            continue
-        function = call.get("function")
-        if not isinstance(function, dict):
-            continue
-        name = function.get("name")
-        arguments = function.get("arguments", "")
-        if (
-            not isinstance(name, str)
-            or not name.strip()
-            or not isinstance(arguments, str)
+    async def _stream(
+        self, path: str, request: LLMRequest, payload: dict[str, Any]
+    ) -> AsyncGenerator[LLMResultChunk, None]:
+        credentials = request.credentials
+        state = _Stream(
+            model=request.model,
+            call_mode=credentials.get("function_calling_type"),
+            tool_calls=ToolCallBuffer(declared_tool_names(payload)),
+        )
+        async with (
+            _response(path, payload, credentials) as response,
+            aclosing(_events(response, credentials)) as events,
         ):
-            continue
-        if arguments:
-            try:
-                json.loads(arguments)
-            except (ValueError, RecursionError):
-                continue
-        call_id = call.get("id")
-        if call_id is not None and not isinstance(call_id, str):
-            continue
-        call_id = call_id or uuid4().hex
-        if call_id in seen:
-            msg = f"Duplicate tool call ID: {call_id}"
-            raise ValueError(msg)
-        seen.add(call_id)
-        completed.append({
-            "id": call_id,
-            "type": "function",
-            "function": {"name": name, "arguments": arguments},
-        })
-    return completed
+            async for data in events:
+                if (chunk := state.feed(data)) is not None:
+                    yield chunk
+        tail, calls = state.finish()
+        if tail is not None:
+            yield tail
+        yield LLMResultChunk(
+            model=request.model,
+            system_fingerprint=state.fingerprint,
+            delta=Delta(
+                index=state.index,
+                message=AssistantMessage.model_validate({
+                    "content": "",
+                    "tool_calls": _output_calls(calls),
+                }),
+                finish_reason=state.reason,
+                usage=await self._response_usage(
+                    request.model,
+                    credentials,
+                    payload,
+                    state.usage,
+                    state.output.getvalue(),
+                    calls,
+                ),
+            ),
+        )

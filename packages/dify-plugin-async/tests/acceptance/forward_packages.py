@@ -12,7 +12,7 @@ import yaml
 from packaging.utils import parse_wheel_filename
 
 from ..daemon.check import lock_dependencies
-from .forward_actions import TESTS, prepare
+from .forward_actions import TESTS, prepare, validate_cases
 
 
 def category(request: dict) -> str:
@@ -31,7 +31,7 @@ def category(request: dict) -> str:
 
 def build(cli: Path, wheel: Path, reference: Path, output: Path) -> None:
     cases = json.loads(reference.read_text(encoding="utf-8"))
-    assert len(cases) == 38
+    validate_cases(cases)
     packages: dict[str, list] = {}
     for case in cases:
         packages.setdefault(category(case["request"]), []).append(case)

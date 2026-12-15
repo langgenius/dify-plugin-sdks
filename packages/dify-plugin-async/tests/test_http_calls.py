@@ -1,19 +1,14 @@
 import asyncio
 import json
-import ssl
-from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import aclosing, asynccontextmanager
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from email import policy
 from email.parser import BytesParser
-from http import HTTPStatus
-from inspect import isawaitable
 from pathlib import Path
-from types import SimpleNamespace
 
 import certifi
 import httpx2
 import pytest
-import tiktoken
 
 from dify_plugin_async import (
     AssistantMessage,
@@ -23,85 +18,15 @@ from dify_plugin_async import (
     LLMResultChunk,
     OpenAICompatibleLLM,
     PromptMessage,
-    PromptMessageTool,
 )
 from dify_plugin_async.errors import InvokeError, InvokeRateLimitError
 from dify_plugin_async.http import request_client
+from dify_plugin_async.model import LLMRequest
 
+from .vendor import model_call, respond, vendor
 from .wire import call, receive, reply, results, send
 
 pytestmark = pytest.mark.anyio
-type Handler = Callable[
-    [str, dict[str, str], bytes, asyncio.StreamWriter], Awaitable[None]
-]
-
-
-@asynccontextmanager
-async def vendor(
-    handler: Handler, tls: ssl.SSLContext | None = None
-) -> AsyncGenerator[str, None]:
-    async def respond(
-        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
-        try:
-            head = await reader.readuntil(b"\r\n\r\n")
-            first, *fields = head.decode("latin-1").strip().split("\r\n")
-            headers = {
-                field.partition(":")[0].lower(): field.partition(":")[2].strip()
-                for field in fields
-            }
-            body = await reader.readexactly(int(headers.get("content-length", 0)))
-            await handler(first.split()[1], headers, body, writer)
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-    async with asyncio.TaskGroup() as tasks:
-        server = await asyncio.start_server(
-            lambda r, w: tasks.create_task(respond(r, w)), "127.0.0.1", 0, ssl=tls
-        )
-        async with server:
-            scheme = "https" if tls else "http"
-            yield f"{scheme}://127.0.0.1:{server.sockets[0].getsockname()[1]}"
-
-
-async def respond(
-    writer: asyncio.StreamWriter, payload: bytes, content_type: str, status: int = 200
-) -> None:
-    writer.write(
-        (
-            f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\n"
-            f"Connection: close\r\nContent-Type: {content_type}\r\n\r\n"
-        ).encode()
-        + payload
-    )
-    await writer.drain()
-
-
-def model_call(session: str, endpoint: str, *, stream: bool) -> dict:
-    return {
-        "session_id": session,
-        "event": "request",
-        "data": {
-            "type": "model",
-            "action": "invoke_llm",
-            "provider": "local",
-            "model": "chat",
-            "model_type": "llm",
-            "user_id": "user",
-            "stream": stream,
-            "model_parameters": {},
-            "tools": None,
-            "stop": None,
-            "credentials": {
-                "endpoint_url": endpoint,
-                "mode": "chat",
-                "function_calling_type": "tool_call",
-                "api_key": "fixture",
-            },
-            "prompt_messages": [{"role": "user", "content": "Hello"}],
-        },
-    }
 
 
 async def test_real_model_http_stream_and_nonstream(
@@ -370,6 +295,44 @@ async def test_reasoning_tool_fragments_and_cumulative_billing(
     assert deltas[-1]["usage"]["currency"] == "CNY"
 
 
+async def test_unindexed_tool_calls_keep_sequential_arguments_on_stdio(
+    model_process: asyncio.subprocess.Process,
+) -> None:
+    pieces = [
+        {"id": "A", "function": {"name": "read", "arguments": "{}"}},
+        {"id": "B", "function": {"name": "write", "arguments": "{"}},
+        {"function": {"arguments": '"value":2}'}},
+        {"function": {"name": "read", "arguments": "{"}},
+        {"function": {"arguments": "}"}},
+    ]
+    events: list[dict] = [
+        {"choices": [{"delta": {"tool_calls": [piece]}}]} for piece in pieces
+    ]
+    events.append({
+        "choices": [{"finish_reason": "tool_calls"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+    })
+
+    async def upstream(
+        _path: str, _headers: dict, _body: bytes, writer: asyncio.StreamWriter
+    ) -> None:
+        body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+        await respond(writer, (body + "data: [DONE]\n\n").encode(), "text/event-stream")
+
+    async with vendor(upstream) as url:
+        await send(model_process, model_call("calls", url, stream=True))
+        frames = (await results(model_process, "calls"))["calls"]
+    assert [frame["type"] for frame in frames] == ["stream", "end"]
+    calls = frames[0]["data"]["delta"]["message"]["tool_calls"]
+    assert [call["function"] for call in calls] == [
+        {"name": "read", "arguments": "{}"},
+        {"name": "write", "arguments": '{"value":2}'},
+        {"name": "read", "arguments": "{}"},
+    ]
+    assert [call["id"] for call in calls[:2]] == ["A", "B"]
+    assert calls[2]["id"].startswith("chatcmpl-tool-")
+
+
 async def test_validate_credentials_and_read_predefined_model(
     model_process: asyncio.subprocess.Process,
 ) -> None:
@@ -442,9 +405,8 @@ async def test_closing_stdin_cancels_the_model_and_closes_vendor_connection(
                 assert await model_process.wait() == 0
 
 
-async def test_vendor_prompt_override_drives_http_and_token_count(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.usefixtures("byte_encoding")
+async def test_vendor_prompt_override_drives_http_and_token_count() -> None:
     prompts = []
 
     class History(OpenAICompatibleLLM):
@@ -472,9 +434,6 @@ async def test_vendor_prompt_override_drives_http_and_token_count(
             "application/json",
         )
 
-    monkeypatch.setattr(
-        tiktoken, "get_encoding", lambda _: SimpleNamespace(encode_ordinary=str.encode)
-    )
     model = History()
     messages = [
         {"role": "assistant", "content": "thought", "opaque_body": "earlier"},
@@ -536,33 +495,13 @@ async def test_subclass_can_edit_the_buffered_result_and_map_provider_errors() -
             return {InvokeRateLimitError: (ValueError,)}
 
         async def _invoke(
-            self,
-            model: str,
-            credentials: dict,
-            prompt_messages: list[PromptMessage],
-            model_parameters: dict,
-            tools: list[PromptMessageTool] | None = None,
-            stop: list[str] | None = None,
-            stream: bool = True,
-            user: str | None = None,
+            self, request: LLMRequest
         ) -> LLMResult | AsyncGenerator[LLMResultChunk, None]:
-            reply = super()._invoke(
-                model,
-                credentials,
-                prompt_messages,
-                model_parameters,
-                tools,
-                stop,
-                stream,
-                user,
-            )
-            if isawaitable(reply):
-                result = await reply
-                assert isinstance(result, LLMResult)
-                result.message.content = result.message.get_text_content().removeprefix(
+            reply = await super()._invoke(request)
+            if isinstance(reply, LLMResult):
+                reply.message.content = reply.message.get_text_content().removeprefix(
                     "<think>secret</think>"
                 )
-                return result
             return reply
 
     async def upstream(

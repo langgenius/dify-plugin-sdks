@@ -1,6 +1,6 @@
 from binascii import unhexlify
-from collections.abc import AsyncGenerator
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from functools import partial
 from io import BytesIO
 from tempfile import NamedTemporaryFile
@@ -71,10 +71,23 @@ def _audio_suffix(header: bytes) -> str:
     return ".mp3"
 
 
-def _open_recording(files: AsyncExitStack, suffix: str) -> IO[bytes]:
-    temp = NamedTemporaryFile(suffix=suffix)  # ruff: ignore[open-file-with-context-handler]
-    files.push_async_callback(close_in_worker, temp.close)
-    return temp.file
+@asynccontextmanager
+async def open_audio_file[T: IO[bytes]](
+    opener: Callable[[], T],
+) -> AsyncGenerator[T, None]:
+    owned: T | None = None
+
+    def acquire() -> T:
+        nonlocal owned
+        # Cancellation can discard the worker result after the file was opened.
+        owned = opener()
+        return owned
+
+    try:
+        yield await run_blocking(acquire, wait_on_cancel=True)
+    finally:
+        if owned is not None:
+            await close_in_worker(owned.close)
 
 
 def _write_hex(file: IO[bytes], encoded: str) -> None:
@@ -87,10 +100,8 @@ async def speech_file(encoded: str) -> AsyncGenerator[IO[bytes], None]:
     if len(encoded) % 2 or not encoded.isascii():
         unhexlify(encoded)  # Keep the decoder's error type for malformed input.
     suffix = _audio_suffix(unhexlify(encoded[: _AUDIO_HEADER_BYTES * 2]))
-    async with AsyncExitStack() as files:
-        file = await run_blocking(
-            partial(_open_recording, files, suffix), wait_on_cancel=True
-        )
+    async with open_audio_file(partial(NamedTemporaryFile, suffix=suffix)) as temp:
+        file = temp.file
         for start in range(0, len(encoded), _HEX_CHUNK_CHARS):
             await run_blocking(
                 partial(_write_hex, file, encoded[start : start + _HEX_CHUNK_CHARS]),

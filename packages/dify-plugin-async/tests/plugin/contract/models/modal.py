@@ -1,21 +1,24 @@
-from collections.abc import Sequence
 from decimal import Decimal
-from typing import IO
 
 from dify_plugin_async.model_modal import (
-    EmbeddingInputType,
+    EmbeddingRequest,
     EmbeddingUsage,
     ModerationModel,
-    MultiModalContent,
+    ModerationRequest,
+    MultimodalEmbeddingRequest,
     MultiModalEmbeddingResult,
+    MultimodalRerankRequest,
     MultiModalRerankResult,
     RerankDocument,
     RerankModel,
+    RerankRequest,
     RerankResult,
     Speech2TextModel,
+    SpeechRequest,
     TextEmbeddingModel,
     TextEmbeddingResult,
     TTSModel,
+    TTSRequest,
 )
 
 
@@ -34,20 +37,13 @@ class ContractEmbedding(ContractCredentials, TextEmbeddingModel):
         del model, credentials
         return [len(text) for text in texts]
 
-    async def _invoke(
-        self,
-        model: str,
-        credentials: dict,
-        texts: list[str],
-        user: str | None = None,
-        input_type: EmbeddingInputType = EmbeddingInputType.DOCUMENT,
-    ) -> TextEmbeddingResult:
-        del user, input_type
+    async def _invoke(self, request: EmbeddingRequest) -> TextEmbeddingResult:
+        tokens = await self.get_num_tokens(
+            request.model, request.credentials, request.texts
+        )
         return TextEmbeddingResult(
-            model=model,
-            embeddings=[
-                [float(n)] for n in await self.get_num_tokens(model, credentials, texts)
-            ],
+            model=request.model,
+            embeddings=[[float(n)] for n in tokens],
             usage=EmbeddingUsage(
                 tokens=0,
                 total_tokens=0,
@@ -60,82 +56,48 @@ class ContractEmbedding(ContractCredentials, TextEmbeddingModel):
         )
 
     async def _invoke_multimodal(
-        self,
-        model: str,
-        credentials: dict,
-        documents: list[MultiModalContent],
-        user: str | None = None,
-        input_type: EmbeddingInputType = EmbeddingInputType.DOCUMENT,
+        self, request: MultimodalEmbeddingRequest
     ) -> MultiModalEmbeddingResult:
         result = await self._invoke(
-            model, credentials, [item.content for item in documents], user, input_type
+            EmbeddingRequest(
+                model=request.model,
+                credentials=request.credentials,
+                texts=[item.content for item in request.documents],
+                user_id=request.user_id,
+                input_type=request.input_type,
+            )
         )
-        return MultiModalEmbeddingResult(**result.model_dump())
+        return MultiModalEmbeddingResult(
+            model=result.model, embeddings=result.embeddings, usage=result.usage
+        )
 
 
 class ContractRerank(ContractCredentials, RerankModel):
-    async def _invoke(
-        self,
-        model: str,
-        credentials: dict,
-        query: str,
-        docs: list[str],
-        score_threshold: float | None = None,
-        top_n: int | None = None,
-        user: str | None = None,
-    ) -> RerankResult:
-        del credentials, query, score_threshold, top_n, user
+    async def _invoke(self, request: RerankRequest) -> RerankResult:
         return RerankResult(
-            model=model, docs=[RerankDocument(index=0, text=docs[0], score=0.9)]
+            model=request.model,
+            docs=[RerankDocument(index=0, text=request.docs[0], score=0.9)],
         )
 
     async def _invoke_multimodal(
-        self,
-        model: str,
-        credentials: dict,
-        query: MultiModalContent,
-        docs: Sequence[MultiModalContent],
-        score_threshold: float | None = None,
-        top_n: int | None = None,
-        user: str | None = None,
+        self, request: MultimodalRerankRequest
     ) -> MultiModalRerankResult:
-        result = await self._invoke(
-            model,
-            credentials,
-            query.content,
-            [item.content for item in docs],
-            score_threshold,
-            top_n,
-            user,
+        return MultiModalRerankResult(
+            model=request.model,
+            docs=[RerankDocument(index=0, text=request.docs[0].content, score=0.9)],
         )
-        return MultiModalRerankResult(**result.model_dump())
 
 
 class ContractTTS(ContractCredentials, TTSModel):
-    async def _invoke(
-        self,
-        model: str,
-        tenant_id: str,
-        credentials: dict,
-        content_text: str,
-        voice: str,
-        user: str | None = None,
-    ) -> bytes:
-        del model, tenant_id, credentials, voice, user
-        return content_text.encode()
+    async def _invoke(self, request: TTSRequest) -> bytes:
+        return request.content_text.encode()
 
 
 class ContractSpeechToText(ContractCredentials, Speech2TextModel):
-    async def _invoke(
-        self, model: str, credentials: dict, file: IO[bytes], user: str | None = None
-    ) -> str:
-        del model, credentials, user
-        return file.read().decode()
+    async def _invoke(self, request: SpeechRequest) -> str:
+        return request.file.read().decode()
 
 
 class ContractModeration(ContractCredentials, ModerationModel):
-    async def _invoke(
-        self, model: str, credentials: dict, text: str, user: str | None = None
-    ) -> bool:
-        del model, credentials, user
-        return text == "blocked"
+    async def _invoke(self, request: ModerationRequest) -> bool:
+        return request.text == "blocked"

@@ -11,6 +11,7 @@ from dify_plugin_async.trigger import (
     EventIgnoreError,
     EventRuntime,
     Subscription,
+    SubscriptionError,
     Trigger,
     TriggerProviderCredentialValidationError,
     TriggerRuntime,
@@ -29,6 +30,14 @@ def context(runtime: TriggerRuntime | EventRuntime) -> dict:
     }
 
 
+class WebhookDispatch(EventDispatch):
+    local_cache_key: str = "private"
+
+
+class WebhookVariables(Variables):
+    local_cache_key: str = "private"
+
+
 class Webhook(Trigger):
     async def _dispatch_event(
         self, subscription: Subscription, request: Request
@@ -36,7 +45,7 @@ class Webhook(Trigger):
         if subscription.properties.get("reject"):
             msg = "invalid webhook"
             raise TriggerValidationError(msg)
-        return EventDispatch(
+        return WebhookDispatch(
             user_id=request.args["state"],
             events=["first", "second"],
             response=Response(
@@ -55,6 +64,7 @@ class Webhook(Trigger):
                 "day": date(2026, 1, 2),
                 "path": request.path,
                 "tag": request.args.getlist("tag"),
+                "title": request.headers["X-Title"],
                 "properties": subscription.properties,
             },
         )
@@ -72,7 +82,7 @@ class WebhookEvent(Event):
         if parameters.get("error"):
             msg = "event failed"
             raise ValueError(msg)
-        return Variables(
+        return WebhookVariables(
             variables={
                 "runtime": context(self.runtime),
                 "day": date(2026, 1, 2),
@@ -80,6 +90,7 @@ class WebhookEvent(Event):
                 "payload": payload,
                 "parameters": parameters,
                 "body": request.get_data().hex(),
+                "title": request.headers["X-Title"],
             }
         )
 
@@ -101,6 +112,11 @@ class WebhookSubscriptions(TriggerSubscriptionConstructor):
     ) -> Subscription:
         assert self.runtime.credentials == credentials
         assert self.runtime.credential_type is credential_type
+        if parameters.get("busy"):
+            msg = "retry later"
+            raise SubscriptionError(
+                msg, error_code="429", external_response={"retry": 1}
+            )
         return Subscription(
             endpoint=endpoint, parameters=parameters, properties=context(self.runtime)
         )

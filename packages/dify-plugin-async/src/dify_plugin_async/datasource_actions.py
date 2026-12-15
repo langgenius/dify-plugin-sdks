@@ -1,47 +1,39 @@
 from collections.abc import AsyncGenerator, Iterator
-from contextlib import aclosing
-from dataclasses import dataclass
-from typing import cast
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic_core import to_jsonable_python
 
 from .datasource import (
+    Datasource,
     DatasourceProvider,
     DatasourceRuntime,
     GetOnlineDocumentPageContentRequest,
     OnlineDocumentDatasource,
     WebsiteCrawlDatasource,
 )
-from .declarations import ProviderCall, load_provider
+from .declarations import ProviderCall, ProviderRegistry
 from .drive import (
     OnlineDriveBrowseFilesRequest,
     OnlineDriveDatasource,
     OnlineDriveDownloadFileRequest,
 )
+from .errors import frame_limit_error
+from .frames import max_base64_raw
 from .invoke_message import InvokeMessage
 from .session import Session
+from .workers import closing_stream
 
 _INLINE_DOWNLOAD_BYTES = 3 * 1024 * 1024
-_OBJECT = TypeAdapter(dict, config=ConfigDict(hide_input_in_errors=True))
+_OBJECT = TypeAdapter(dict[str, Any], config=ConfigDict(hide_input_in_errors=True))
 
 
 class _DatasourceCall(ProviderCall):
     datasource: str
 
-    def runtime(self, session: Session) -> DatasourceRuntime:
-        return DatasourceRuntime(
-            credentials=self.credentials,
-            user_id=self.user_id,
-            session_id=session.session_id,
-        )
 
-
-class DatasourceCrawlWebsiteRequest(_DatasourceCall):
-    datasource_parameters: dict
-
-
-class DatasourceGetPagesRequest(_DatasourceCall):
-    datasource_parameters: dict
+class DatasourceParametersRequest(_DatasourceCall):
+    datasource_parameters: dict[str, Any]
 
 
 class DatasourceGetPageContentRequest(_DatasourceCall):
@@ -56,98 +48,104 @@ class DatasourceOnlineDriveDownloadFileRequest(_DatasourceCall):
     request: OnlineDriveDownloadFileRequest
 
 
-def _response(value: object) -> dict:
+def _response(value: object) -> dict[str, Any]:
     if isinstance(value, BaseModel):
         value = value.model_dump(mode="json")
-    return _OBJECT.validate_python(value)
+    return value if isinstance(value, dict) else _OBJECT.validate_python(value)
 
 
-def _download(drive: OnlineDriveDatasource, file: object, limit: int) -> Iterator[dict]:
-    if not isinstance(file, InvokeMessage):
-        yield _response(file)
-        return
-    blob = (
-        file.message.blob
-        if isinstance(file.message, InvokeMessage.BlobMessage)
-        else None
-    )
-    chunked = (
-        isinstance(blob, bytes)
-        and len(blob) > _INLINE_DOWNLOAD_BYTES
-        and drive.accepts_download_chunks
-    )
-    if (
-        not chunked
-        and isinstance(blob, bytes)
-        and (size := 4 * ((len(blob) + 2) // 3)) > limit
+def _download(drive: OnlineDriveDatasource, file: object) -> Iterator[dict[str, Any]]:
+    if isinstance(file, InvokeMessage) and file.type is InvokeMessage.MessageType.BLOB:
+        payload = InvokeMessage.BlobMessage.model_validate(file.message)
+        inline = file.model_dump(mode="json", exclude={"message"})
+        body = payload.model_dump(mode="json", exclude={"blob"})
+    else:
+        # Match the wire keys and type without serializing raw blob bytes as UTF-8.
+        inline = _OBJECT.validate_python(_response(file))
+        if "type" in inline:
+            inline["type"] = to_jsonable_python(inline["type"])
+        kind = inline.get("type")
+        if not isinstance(kind, str) or kind not in {"blob", "blob_chunk"}:
+            yield inline
+            return
+        if kind == "blob_chunk" and drive.accepts_download_chunks is not True:
+            msg = "Download returned blob_chunk but the consumer has not enabled chunks"
+            raise ValueError(msg)
+        body = _OBJECT.validate_python(_response(inline.get("message")))
+        if kind == "blob_chunk":
+            inline["message"] = body
+            chunk = InvokeMessage.model_validate(inline)
+            body.update(chunk.model_dump(mode="json", include={"message"})["message"])
+            yield inline
+            return
+        payload = InvokeMessage.BlobMessage.model_validate(body)
+        file = InvokeMessage(
+            type=InvokeMessage.MessageType.BLOB,
+            message=payload,
+            meta=inline.get("meta"),
+        )
+    # Size the same metadata and extension fields that will go over the wire.
+    inline.update(type="blob", message=body)
+    body["blob"] = ""
+    blob = payload.blob
+    remaining = drive.session.frames.remaining(inline)
+    max_inline = max_base64_raw(remaining)
+    if drive.accepts_download_chunks is True and len(blob) > min(
+        _INLINE_DOWNLOAD_BYTES, max_inline
     ):
+        yield from drive.session.frames.message_frames(file, chunked=True)
+        return
+    if len(blob) > max_inline:
+        limit = drive.session.config.MAX_OUTPUT_FRAME_BYTES
         if len(blob) > _INLINE_DOWNLOAD_BYTES:
             msg = "Download exceeds one frame and the consumer has not enabled chunks"
-        else:
+            raise ValueError(msg)
+        size = 4 * ((len(blob) + 2) // 3)
+        if size > limit:
             msg = (
                 f"Download content requires {size} bytes in base64, "
                 f"exceeding the {limit}-byte output frame limit"
             )
-        raise ValueError(msg)
-    yield from file.frames(chunked=chunked)
+            raise ValueError(msg)
+        raise frame_limit_error(limit - remaining + size, limit)
+    body.update(payload.model_dump(mode="json", include={"blob"}))
+    yield inline
 
 
-type _Datasource = (
-    WebsiteCrawlDatasource | OnlineDocumentDatasource | OnlineDriveDatasource
-)
-_TYPES: dict[str, type[_Datasource]] = {
+_TYPES: dict[str, type[Datasource]] = {
     "website_crawl": WebsiteCrawlDatasource,
     "online_document": OnlineDocumentDatasource,
     "online_drive": OnlineDriveDatasource,
 }
 
 
-@dataclass
-class _Provider:
-    provider: type[DatasourceProvider]
-    base: type[_Datasource]
-    datasources: dict[str, type[_Datasource]]
-    oauth: bool
-
-
-class Datasources:
-    def __init__(self) -> None:
-        self._providers: dict[str, _Provider] = {}
-
-    def load(self, entry: dict) -> None:
+class Datasources(ProviderRegistry[DatasourceProvider, Datasource]):
+    def load(self, entry: dict[str, Any]) -> str:
         kind = entry["provider_type"]
         base = _TYPES.get(kind)
         if base is None:
             msg = f"Unsupported datasource provider type: {kind}"
             raise ValueError(msg)
-        provider, datasources = load_provider(
-            entry, "datasources", DatasourceProvider, base
-        )
-        self._providers[entry["identity"]["name"]] = _Provider(
-            provider, base, datasources, entry.get("oauth_schema") is not None
-        )
+        return self._register(entry, "datasources", DatasourceProvider, base)
 
-    def _implementation[T](
-        self, request: _DatasourceCall, base: type[T], kind: str
-    ) -> type[T]:
-        provider = self._providers.get(request.provider)
-        if provider and provider.base is base:
-            cls = provider.datasources.get(request.datasource)
-            if cls is not None:
-                return cast("type[T]", cls)
-        msg = (
-            f"{kind} datasource {request.datasource} not found "
-            f"for provider {request.provider}"
+    def _datasource[T: Datasource](
+        self, session: Session, request: _DatasourceCall, base: type[T], kind: str
+    ) -> T:
+        cls = self._member(request.provider, request.datasource, base)
+        if cls is None:
+            msg = (
+                f"{kind} datasource {request.datasource} not found "
+                f"for provider {request.provider}"
+            )
+            raise ValueError(msg)
+        return cls(
+            DatasourceRuntime(request.credentials, request.user_id, session.session_id),
+            session,
         )
-        raise ValueError(msg)
-
-    def oauth_provider(self, provider: str) -> DatasourceProvider | None:
-        entry = self._providers.get(provider)
-        return entry.provider() if entry and entry.oauth else None
 
     async def dispatch(
-        self, session: Session, data: dict
-    ) -> AsyncGenerator[dict, None]:
+        self, session: Session, data: dict[str, Any]
+    ) -> AsyncGenerator[dict[str, Any], None]:
         match data.get("action"):
             case "validate_datasource_credentials":
                 call = ProviderCall.model_validate(data)
@@ -158,54 +156,54 @@ class Datasources:
                 await provider.provider().validate_credentials(call.credentials)
                 yield {"result": True}
             case "invoke_website_datasource_get_crawl":
-                crawl = DatasourceCrawlWebsiteRequest.model_validate(data)
-                cls = self._implementation(
-                    crawl, WebsiteCrawlDatasource, "Website crawl"
+                crawl = DatasourceParametersRequest.model_validate(data)
+                website = self._datasource(
+                    session, crawl, WebsiteCrawlDatasource, "Website crawl"
                 )
-                website = cls(crawl.runtime(session), session)
-                async with aclosing(
+                async with closing_stream(
                     website.website_crawl(crawl.datasource_parameters)
                 ) as messages:
                     async for message in messages:
                         yield _response(message)
+                        del message
             case "invoke_online_document_datasource_get_pages":
-                pages = DatasourceGetPagesRequest.model_validate(data)
-                cls = self._implementation(
-                    pages, OnlineDocumentDatasource, "Online document"
+                pages = DatasourceParametersRequest.model_validate(data)
+                document = self._datasource(
+                    session, pages, OnlineDocumentDatasource, "Online document"
                 )
-                document = cls(pages.runtime(session), session)
                 yield _response(await document.get_pages(pages.datasource_parameters))
             case "invoke_online_document_datasource_get_page_content":
                 content = DatasourceGetPageContentRequest.model_validate(data)
-                cls = self._implementation(
-                    content, OnlineDocumentDatasource, "Online document"
+                document = self._datasource(
+                    session, content, OnlineDocumentDatasource, "Online document"
                 )
-                document = cls(content.runtime(session), session)
-                async with aclosing(document.get_content(content.page)) as messages:
+                async with closing_stream(
+                    document.get_content(content.page)
+                ) as messages:
                     async for message in messages:
                         if isinstance(message, InvokeMessage):
-                            for frame in message.frames():
+                            for frame in session.frames.message_frames(message):
                                 yield frame
+                                del frame
                         else:
                             yield _response(message)
+                        del message
             case "invoke_online_drive_browse_files":
                 browse = DatasourceOnlineDriveBrowseFilesRequest.model_validate(data)
-                cls = self._implementation(
-                    browse, OnlineDriveDatasource, "Online drive"
+                drive = self._datasource(
+                    session, browse, OnlineDriveDatasource, "Online drive"
                 )
-                drive = cls(browse.credentials, session)
-                yield _response(await drive.browse_files(browse.request.model_dump()))
+                yield _response(await drive.browse_files(browse.request))
             case "invoke_online_drive_download_file":
                 download = DatasourceOnlineDriveDownloadFileRequest.model_validate(data)
-                cls = self._implementation(
-                    download, OnlineDriveDatasource, "Online drive"
+                drive = self._datasource(
+                    session, download, OnlineDriveDatasource, "Online drive"
                 )
-                drive = cls(download.credentials, session)
-                async with aclosing(
-                    drive.download_file(download.request.model_dump())
+                async with closing_stream(
+                    drive.download_file(download.request)
                 ) as files:
                     async for file in files:
-                        for frame in _download(
-                            drive, file, session.config.MAX_OUTPUT_FRAME_BYTES
-                        ):
+                        for frame in _download(drive, file):
                             yield frame
+                            del frame
+                        del file

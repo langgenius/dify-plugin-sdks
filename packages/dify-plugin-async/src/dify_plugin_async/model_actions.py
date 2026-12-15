@@ -1,22 +1,21 @@
 from collections.abc import AsyncGenerator, Callable, Sequence
-from contextlib import aclosing, nullcontext
 from functools import partial
-from inspect import isawaitable
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Any, Literal
 
 import yaml
-from pydantic import BeforeValidator, Field, JsonValue
+from pydantic import Field, JsonValue
 
 from .audio import speech_file
 from .declarations import ProviderCall, declaration, implementation, implementations
-from .messages import PromptMessage, parse_prompt_message
+from .errors import frame_limit_error
+from .frames import hex_chunks
+from .messages import RolePromptMessage
 from .model import (
     AIModel,
     LargeLanguageModel,
     LLMPollingResult,
     ModelProvider,
-    implements_hook,
 )
 from .model_modal import (
     EmbeddingInputType,
@@ -29,7 +28,7 @@ from .model_modal import (
 )
 from .model_schema import ModelProviderSchema, ModelSchema, ModelType
 from .session import Session
-from .tool_schema import PromptMessageTool
+from .tool_schema import PromptMessageTool, ToolChoice
 
 _MODEL_FAMILIES = (
     LargeLanguageModel,
@@ -39,6 +38,51 @@ _MODEL_FAMILIES = (
     Speech2TextModel,
     ModerationModel,
 )
+
+
+def _implements_model(cls: type[AIModel], family: type[AIModel]) -> bool:
+    for hook in ("_invoke", "_invoke_multimodal"):
+        default = getattr(family, hook, None)
+        if default is not None and getattr(cls, hook) is not default:
+            return True
+    return issubclass(cls, LargeLanguageModel) and cls.has_polling_hooks()
+
+
+def _provider_schema(entry: dict[str, Any]) -> ModelProviderSchema:
+    catalogs = entry.get("models", {})
+    if not isinstance(catalogs, dict):
+        msg = "models should be a glob path list"
+        raise TypeError(msg)
+    root = Path.cwd().resolve()
+    positions = dict(entry.get("position") or {})
+    catalog: list[ModelSchema] = []
+    for family in _MODEL_FAMILIES:
+        kind = family.model_type.name.lower()
+        spec = catalogs.get(kind) or {}
+        for pattern in spec.get("predefined") or ():
+            if not isinstance(pattern, str):
+                msg = f"Model glob pattern must be a string: {pattern!r}"
+                raise TypeError(msg)
+            pattern_path = Path(pattern)
+            if not pattern or pattern_path.is_absolute() or ".." in pattern_path.parts:
+                msg = f"Invalid model glob pattern: {pattern!r}"
+                raise ValueError(msg)
+            for path in sorted(root.glob(pattern)):
+                resolved = path.resolve()
+                if not resolved.is_relative_to(root):
+                    msg = f"Model path escapes plugin root: {path}"
+                    raise ValueError(msg)
+                if path.name.endswith("_position.yaml"):
+                    order = yaml.safe_load(resolved.read_text(encoding="utf-8"))
+                    if order is not None:
+                        positions[kind] = order
+                    continue
+                data = declaration(str(resolved.relative_to(root)))
+                catalog.append(ModelSchema.model_validate(data))
+    provider = {**entry, "models": catalog}
+    if positions:
+        provider["position"] = positions
+    return ModelProviderSchema.model_validate(provider)
 
 
 class ModelSelection(ProviderCall):
@@ -56,54 +100,29 @@ class ModelSelection(ProviderCall):
             raise mismatch(msg)
         return instance
 
-    def arguments(self) -> dict:
-        # Keep validated model objects and enums intact when calling plugin hooks.
-        return {
-            name: getattr(self, name)
-            for name in type(self).model_fields
-            if name not in {"provider", "model_type"}
-        }
-
 
 class LLMTokenRequest(ModelSelection):
-    prompt_messages: list[
-        Annotated[PromptMessage, BeforeValidator(parse_prompt_message)]
-    ]
+    prompt_messages: list[RolePromptMessage]
     tools: list[PromptMessageTool] | None
 
-    def arguments(self, *, public_override: bool = False) -> dict:
-        arguments = super().arguments()
-        if not public_override:
-            return arguments
-        arguments["prompt_messages"] = [
-            message.model_dump(mode="json") for message in self.prompt_messages
-        ]
-        if self.tools is not None:
-            arguments["tools"] = [tool.model_dump(mode="json") for tool in self.tools]
-        return arguments
 
-
-class LLMCall(LLMTokenRequest):
-    model_parameters: dict
+class _PromptCall(LLMTokenRequest):
+    tool_choice: ToolChoice | None = None
+    model_parameters: dict[str, Any]
     stop: list[str] | None
-    stream: bool = True
     # Dify also sends this for ordinary LLM calls. Only start_polling forwards it.
-    json_schema: dict[str, JsonValue] | None = Field(None, exclude=True)
-
-    def arguments(self, *, public_override: bool = False) -> dict:
-        arguments = super().arguments(public_override=public_override)
-        del arguments["json_schema"]
-        return arguments
-
-
-class StartPollingRequest(LLMTokenRequest):
-    model_parameters: dict
-    stop: list[str] | None
-    stream: Literal[False] = False
     json_schema: dict[str, JsonValue] | None = None
 
 
-class CheckPollingRequest(ModelSelection):
+class LLMCall(_PromptCall):
+    stream: bool = True
+
+
+class StartPollingCall(_PromptCall):
+    stream: Literal[False] = False
+
+
+class CheckPollingCall(ModelSelection):
     plugin_state: dict[str, JsonValue] = Field(min_length=1)
 
 
@@ -111,24 +130,24 @@ class EmbeddingTokenRequest(ModelSelection):
     texts: list[str]
 
 
-class TextEmbeddingRequest(EmbeddingTokenRequest):
+class TextEmbeddingCall(EmbeddingTokenRequest):
     input_type: EmbeddingInputType
 
 
-class MultimodalEmbeddingRequest(ModelSelection):
+class MultimodalEmbeddingCall(ModelSelection):
     model_type: ModelType = ModelType.TEXT_EMBEDDING
     documents: list[MultiModalContent]
     input_type: EmbeddingInputType = EmbeddingInputType.DOCUMENT
 
 
-class RerankRequest(ModelSelection):
+class RerankCall(ModelSelection):
     query: str
     docs: list[str]
     score_threshold: float | None
     top_n: int | None
 
 
-class MultimodalRerankRequest(ModelSelection):
+class MultimodalRerankCall(ModelSelection):
     model_type: ModelType = ModelType.RERANK
     query: MultiModalContent
     docs: Sequence[MultiModalContent]
@@ -136,7 +155,7 @@ class MultimodalRerankRequest(ModelSelection):
     top_n: int | None
 
 
-class TTSRequest(ModelSelection):
+class TTSCall(ModelSelection):
     content_text: str
     voice: str
     tenant_id: str
@@ -146,11 +165,11 @@ class TTSVoicesRequest(ModelSelection):
     language: str | None
 
 
-class SpeechRequest(ModelSelection):
+class SpeechCall(ModelSelection):
     file: str
 
 
-class ModerationRequest(ModelSelection):
+class ModerationCall(ModelSelection):
     text: str
 
 
@@ -158,54 +177,45 @@ class Models:
     def __init__(self) -> None:
         self.providers: dict[str, ModelProvider] = {}
 
-    def load(self, entry: dict) -> str:
+    def load(self, entry: dict[str, Any]) -> str:
         name = entry["provider"]
-        schemas: dict[ModelType, list[ModelSchema]] = {}
-        catalog: list[ModelSchema] = []
-        catalogs = entry.get("models", {})
-        if not isinstance(catalogs, dict):
-            msg = "models should be a glob path list"
-            raise TypeError(msg)
-        positions = dict(entry.get("position") or {})
-        for kind in (
-            "llm",
-            "text_embedding",
-            "rerank",
-            "tts",
-            "speech2text",
-            "moderation",
-        ):
-            spec = catalogs.get(kind, {})
-            for pattern in spec.get("predefined", []):
-                for path in Path.cwd().glob(pattern):
-                    if path.name.endswith("_position.yaml"):
-                        positions[kind] = yaml.safe_load(
-                            path.read_text(encoding="utf-8")
-                        )
-                        continue
-                    schema = ModelSchema.model_validate(declaration(str(path)))
-                    schemas.setdefault(ModelType(schema.model_type), []).append(schema)
-                    catalog.append(schema)
-        provider_data = {**entry, "models": catalog}
-        if positions:
-            provider_data["position"] = positions
-        provider_schema = ModelProviderSchema.model_validate(provider_data)
+        provider_schema = _provider_schema(entry)
         sources = provider_schema.extra.python
-        provider = implementation([sources.provider_source], ModelProvider)
-        factories: dict[ModelType, Callable[[], AIModel]] = {}
+        provider = implementation(sources.provider_source, ModelProvider)
+        candidates_by_type: dict[ModelType, list[tuple[type[AIModel], bool]]] = {}
         for source in sources.model_sources:
+            module_name = ".".join(Path(source).with_suffix("").parts)
             for cls in implementations(source, AIModel, include_imported=True):
                 family = next(
                     (base for base in _MODEL_FAMILIES if issubclass(cls, base)), None
                 )
-                if family is None or not implements_hook(cls, family, "invoke"):
+                if family is None or not _implements_model(cls, family):
                     continue
-                model_type = cls.model_type
-                ordered = schemas.get(model_type, [])
-                by_name = {item.model: item for item in ordered}
-                factories[model_type] = partial(
-                    cls.from_declarations, by_name, ordered=ordered
+                if cls.model_type not in provider_schema.supported_model_types:
+                    continue
+                candidates_by_type.setdefault(cls.model_type, []).append((
+                    cls,
+                    cls.__module__ == module_name,
+                ))
+        factories: dict[ModelType, Callable[[], AIModel]] = {}
+        for model_type, group in candidates_by_type.items():
+            # Prefer concrete subclasses over their bases, then local over imported.
+            non_base = [
+                (cls, local)
+                for cls, local in group
+                if not any(
+                    other is not cls and issubclass(other, cls) for other, _ in group
                 )
+            ]
+            local_only = [cls for cls, local in non_base if local]
+            chosen = local_only[-1] if local_only else non_base[-1][0]
+            ordered = [
+                item for item in provider_schema.models if item.model_type == model_type
+            ]
+            by_name = {item.model: item for item in ordered}
+            factories[model_type] = partial(
+                chosen.from_declarations, by_name, ordered=ordered
+            )
         self.providers[name] = provider(provider_schema, factories)
         return name
 
@@ -216,28 +226,25 @@ class Models:
             raise ValueError(msg)
         return provider
 
-    def _instance(self, request: ModelSelection) -> AIModel | None:
-        provider = self.providers.get(request.provider)
-        return (
-            provider.get_model_instance(request.model_type)
-            if provider is not None
-            else None
-        )
-
     def _select[R: ModelSelection, M: AIModel](
         self,
-        data: dict,
+        data: dict[str, Any],
         request_type: type[R],
         model_class: type[M],
         mismatch: type[Exception] = ValueError,
     ) -> tuple[R, M]:
         request = request_type.model_validate(data)
-        return request, request.require(self._instance(request), model_class, mismatch)
+        provider = self.providers.get(request.provider)
+        instance = (
+            provider.get_model_instance(request.model_type)
+            if provider is not None
+            else None
+        )
+        return request, request.require(instance, model_class, mismatch)
 
     async def dispatch(
-        self, session: Session, data: dict
-    ) -> AsyncGenerator[dict, None]:
-        del session
+        self, session: Session, data: dict[str, Any]
+    ) -> AsyncGenerator[dict[str, Any], None]:
         match data.get("action"):
             case "validate_provider_credentials":
                 request = ProviderCall.model_validate(data)
@@ -247,8 +254,11 @@ class Models:
                 yield {"result": True, "credentials": request.credentials}
             case "validate_model_credentials":
                 request = ModelSelection.model_validate(data)
-                model = self._provider(request.provider).get_model_instance(
-                    request.model_type
+                model = request.require(
+                    self._provider(request.provider).get_model_instance(
+                        request.model_type
+                    ),
+                    AIModel,
                 )
                 await model.validate_credentials(request.model, request.credentials)
                 yield {"result": True, "credentials": request.credentials}
@@ -274,39 +284,51 @@ class Models:
                 }
             case "invoke_llm":
                 request, model = self._select(data, LLMCall, LargeLanguageModel)
-                arguments = request.arguments(
-                    public_override=type(model).invoke is not LargeLanguageModel.invoke
+                chunks = model.invoke(
+                    model=request.model,
+                    credentials=request.credentials,
+                    prompt_messages=request.prompt_messages,
+                    model_parameters=request.model_parameters,
+                    tools=request.tools,
+                    tool_choice=request.tool_choice,
+                    stop=request.stop,
+                    stream=request.stream,
+                    user_id=request.user_id,
                 )
-                with model.invoke_errors():
-                    async with aclosing(model.invoke(**arguments)) as chunks:
-                        async for chunk in chunks:
-                            yield chunk.model_dump(mode="json")
-            case "start_polling" | "check_polling":
-                if data["action"] == "start_polling":
-                    request, model = self._select(
-                        data, StartPollingRequest, LargeLanguageModel, TypeError
-                    )
-                    hook = model.start_polling
-                    public_override = (
-                        type(model).start_polling
-                        is not LargeLanguageModel.start_polling
-                    )
-                    arguments = request.arguments(public_override=public_override)
-                else:
-                    request, model = self._select(
-                        data, CheckPollingRequest, LargeLanguageModel, TypeError
-                    )
-                    hook = model.check_polling
-                    public_override = (
-                        type(model).check_polling
-                        is not LargeLanguageModel.check_polling
-                    )
-                    arguments = request.arguments()
                 try:
-                    if public_override:
-                        await model.require_polling(request.model, request.credentials)
-                    with model.invoke_errors() if public_override else nullcontext():
-                        result = await hook(**arguments)
+                    async for chunk in chunks:
+                        yield chunk.model_dump(mode="json")
+                        del chunk
+                finally:
+                    await chunks.aclose()
+            case "start_polling" | "check_polling" as action:
+                request_type = (
+                    StartPollingCall if action == "start_polling" else CheckPollingCall
+                )
+                request, model = self._select(
+                    data, request_type, LargeLanguageModel, TypeError
+                )
+                try:
+                    if isinstance(request, StartPollingCall):
+                        result = await model.start_polling(
+                            model=request.model,
+                            credentials=request.credentials,
+                            prompt_messages=request.prompt_messages,
+                            model_parameters=request.model_parameters,
+                            tools=request.tools,
+                            tool_choice=request.tool_choice,
+                            stop=request.stop,
+                            stream=request.stream,
+                            user_id=request.user_id,
+                            json_schema=request.json_schema,
+                        )
+                    else:
+                        result = await model.check_polling(
+                            model=request.model,
+                            credentials=request.credentials,
+                            plugin_state=request.plugin_state,
+                            user_id=request.user_id,
+                        )
                 except NotImplementedError as exc:
                     msg = (
                         f"Model `{request.model}` for provider `{request.provider}` "
@@ -316,17 +338,51 @@ class Models:
                 yield LLMPollingResult.model_validate(result).model_dump(mode="json")
             case "invoke_text_embedding":
                 request, model = self._select(
-                    data, TextEmbeddingRequest, TextEmbeddingModel
+                    data, TextEmbeddingCall, TextEmbeddingModel
                 )
-                with model.invoke_errors():
-                    result = await model.invoke(**request.arguments())
+                result = await model.invoke(
+                    model=request.model,
+                    credentials=request.credentials,
+                    texts=request.texts,
+                    input_type=request.input_type,
+                    user_id=request.user_id,
+                )
                 yield result.model_dump(mode="json")
             case "invoke_multimodal_embedding":
                 request, model = self._select(
-                    data, MultimodalEmbeddingRequest, TextEmbeddingModel
+                    data, MultimodalEmbeddingCall, TextEmbeddingModel
                 )
-                with model.invoke_errors(multimodal=True):
-                    result = await model.invoke_multimodal(**request.arguments())
+                result = await model.invoke_multimodal(
+                    model=request.model,
+                    credentials=request.credentials,
+                    documents=request.documents,
+                    input_type=request.input_type,
+                    user_id=request.user_id,
+                )
+                yield result.model_dump(mode="json")
+            case "invoke_rerank":
+                request, model = self._select(data, RerankCall, RerankModel)
+                result = await model.invoke(
+                    model=request.model,
+                    credentials=request.credentials,
+                    query=request.query,
+                    docs=request.docs,
+                    score_threshold=request.score_threshold,
+                    top_n=request.top_n,
+                    user_id=request.user_id,
+                )
+                yield result.model_dump(mode="json")
+            case "invoke_multimodal_rerank":
+                request, model = self._select(data, MultimodalRerankCall, RerankModel)
+                result = await model.invoke_multimodal(
+                    model=request.model,
+                    credentials=request.credentials,
+                    query=request.query,
+                    docs=request.docs,
+                    score_threshold=request.score_threshold,
+                    top_n=request.top_n,
+                    user_id=request.user_id,
+                )
                 yield result.model_dump(mode="json")
             case "get_text_embedding_num_tokens":
                 request, model = self._select(
@@ -337,32 +393,37 @@ class Models:
                         request.model, request.credentials, request.texts
                     )
                 }
-            case "invoke_rerank":
-                request, model = self._select(data, RerankRequest, RerankModel)
-                with model.invoke_errors():
-                    result = await model.invoke(**request.arguments())
-                yield result.model_dump(mode="json")
-            case "invoke_multimodal_rerank":
-                request, model = self._select(
-                    data, MultimodalRerankRequest, RerankModel
-                )
-                with model.invoke_errors(multimodal=True):
-                    result = await model.invoke_multimodal(**request.arguments())
-                yield result.model_dump(mode="json")
             case "invoke_tts":
-                request, model = self._select(data, TTSRequest, TTSModel, TypeError)
-                mime = await model.get_tts_model_mime_type(
-                    request.model, request.credentials
-                )
-                metadata = {"mime_type": mime} if mime is not None else {}
-                with model.invoke_errors():
-                    audio = model.invoke(**request.arguments())
-                    if isawaitable(audio):
-                        yield {"result": (await audio).hex(), **metadata}
-                    else:
-                        async with aclosing(audio) as chunks:
-                            async for chunk in chunks:
-                                yield {"result": chunk.hex(), **metadata}
+                request, model = self._select(data, TTSCall, TTSModel, TypeError)
+                with model.invocation():
+                    mime = await model.get_tts_model_mime_type(
+                        request.model, request.credentials
+                    )
+                    metadata = {"mime_type": mime} if mime is not None else {}
+                    remaining = session.frames.remaining({"result": "", **metadata})
+                    max_raw = remaining // 2
+                    if max_raw < 1:
+                        limit = session.config.MAX_OUTPUT_FRAME_BYTES
+                        raise frame_limit_error(limit - remaining + 2, limit)
+                    chunks = model.invoke(
+                        model=request.model,
+                        credentials=request.credentials,
+                        tenant_id=request.tenant_id,
+                        content_text=request.content_text,
+                        voice=request.voice,
+                        user_id=request.user_id,
+                    )
+                try:
+                    async for chunk in chunks:
+                        parts = hex_chunks(chunk, max_raw)
+                        del chunk
+                        try:
+                            for part in parts:
+                                yield {"result": part, **metadata}
+                        finally:
+                            parts.close()
+                finally:
+                    await chunks.aclose()
             case "get_tts_model_voices":
                 request, model = self._select(data, TTSVoicesRequest, TTSModel)
                 yield {
@@ -371,23 +432,24 @@ class Models:
                     )
                 }
             case "invoke_speech2text":
-                request = SpeechRequest.model_validate(data)
+                request, model = self._select(data, SpeechCall, Speech2TextModel)
                 del data
-                instance = self._instance(request)
                 async with speech_file(request.file) as file:
-                    model = request.require(instance, Speech2TextModel)
-                    with model.invoke_errors():
-                        transcription = model.invoke(
-                            model=request.model,
-                            credentials=request.credentials,
-                            file=file,
-                            user_id=request.user_id,
-                        )
-                        del request
-                        result = await transcription
+                    transcription = model.invoke(
+                        model=request.model,
+                        credentials=request.credentials,
+                        file=file,
+                        user_id=request.user_id,
+                    )
+                    del request
+                    result = await transcription
                 yield {"result": result}
             case "invoke_moderation":
-                request, model = self._select(data, ModerationRequest, ModerationModel)
-                with model.invoke_errors():
-                    result = await model.invoke(**request.arguments())
+                request, model = self._select(data, ModerationCall, ModerationModel)
+                result = await model.invoke(
+                    model=request.model,
+                    credentials=request.credentials,
+                    text=request.text,
+                    user_id=request.user_id,
+                )
                 yield {"result": result}

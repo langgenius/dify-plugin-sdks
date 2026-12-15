@@ -3,8 +3,8 @@ from collections.abc import AsyncGenerator
 from dify_plugin_async import (
     CredentialCheckResult,
     InputFile,
+    InvokeMessage,
     Tool,
-    ToolMessage,
     ToolParameter,
     ToolProvider,
     ToolSelector,
@@ -37,8 +37,12 @@ def _inspect(value: object) -> object:
 
 
 class Catalog(Tool):
-    async def _invoke(self, tool_parameters: dict) -> AsyncGenerator[ToolMessage, None]:
-        if tool_parameters.get("inspect_credentials"):
+    async def _invoke(
+        self, tool_parameters: dict
+    ) -> AsyncGenerator[InvokeMessage, None]:
+        if tool_parameters.get("generic_blob"):
+            yield InvokeMessage(type="blob", message=b"\x00\xff")
+        elif tool_parameters.get("inspect_credentials"):
             kind = self.runtime.credential_type
             yield self.create_json_message([kind.name, kind.value])
         elif "echo" in tool_parameters:

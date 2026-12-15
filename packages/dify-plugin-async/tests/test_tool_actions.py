@@ -1,11 +1,19 @@
 import asyncio
+import base64
 import shutil
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from dify_plugin_async import CredentialType, ToolRuntime
+from dify_plugin_async import (
+    CredentialType,
+    ToolInvocation,
+    ToolMessage,
+    ToolRuntime,
+)
+from dify_plugin_async.frames import FrameBudget, encode_frame, session_message
 from dify_plugin_async.registration import Registration
 
 from .conftest import PLUGIN, _run_plugin
@@ -149,7 +157,18 @@ def test_credentials_from_python_use_the_same_enum_as_daemon_requests() -> None:
     assert (
         Catalog.from_credentials({}).runtime.credential_type is CredentialType.API_KEY
     )
-    assert ToolRuntime({}, "oauth2", None, None).credential_type is CredentialType.OAUTH
+    runtime = ToolRuntime({}, "oauth2", None, None)  # ty: ignore[invalid-argument-type]
+    assert runtime.credential_type is CredentialType.OAUTH
+
+
+def test_plugin_provider_is_only_valid_in_agent_descriptions() -> None:
+    with pytest.raises(ValidationError, match="provider_type"):
+        ToolInvocation.model_validate({
+            "provider_type": "plugin",
+            "provider": "acme/search",
+            "tool_name": "lookup",
+            "parameters": {},
+        })
 
 
 @pytest.mark.anyio
@@ -233,15 +252,29 @@ async def test_provider_result_format_and_recovery(
 
 
 @pytest.mark.anyio
-async def test_missing_runtime_parameter_hook(
-    process: asyncio.subprocess.Process,
+@pytest.mark.parametrize(
+    ("action", "fields", "message"),
+    [
+        (
+            "get_tool_runtime_parameters",
+            {},
+            "Tool `lookup` does not implement runtime parameters",
+        ),
+        ("invoke_tool", {"provider": "missing"}, "Provider `missing` not found"),
+        (
+            "invoke_tool",
+            {"tool": "unknown"},
+            "Tool `unknown` not found for provider `store`",
+        ),
+    ],
+)
+async def test_unknown_tool_targets_return_one_error_and_end(
+    process: asyncio.subprocess.Process, action: str, fields: dict, message: str
 ) -> None:
-    first = await _action(process, "static", "get_tool_runtime_parameters")
+    first = await _action(process, "static", action, **fields)
     assert first["type"] == "error"
-    assert (first["data"]["error_type"], first["data"]["message"]) == (
-        "ValueError",
-        "Tool `lookup` does not implement runtime parameters",
-    )
+    assert first["data"]["error_type"] == "ValueError"
+    assert first["data"]["message"] == message
 
 
 @pytest.mark.anyio
@@ -271,6 +304,12 @@ async def test_file_and_tool_selector_parameters_on_the_wire(
         "tool_description": "Book a date",
         "tool_configuration": {},
         "tool_parameters": {
+            "uploads": {
+                "name": "uploads",
+                "type": "system-files",
+                "required": True,
+                "description": "Attachments",
+            },
             "when": {
                 "name": "when",
                 "type": "date-range",
@@ -339,3 +378,95 @@ async def test_file_and_tool_selector_parameters_on_the_wire(
         "file": {"file": "report"},
         "files": [{"file": "report"}, {"file": "report"}],
     }
+
+
+@pytest.mark.anyio
+async def test_tool_chunks_a_plain_invoke_message(
+    catalog: asyncio.subprocess.Process,
+) -> None:
+    await send(catalog, call("blob", generic_blob=True))
+    data, final, end = (await results(catalog, "blob"))["blob"]
+    assert data["data"]["type"] == final["data"]["type"] == "blob_chunk"
+    part = data["data"]["message"]
+    assert base64.b64decode(part["blob"]) == b"\x00\xff"
+    assert final["data"]["message"] == {**part, "sequence": 1, "blob": "", "end": True}
+    assert end["type"] == "end"
+
+
+def test_blob_chunk_framing_adapts_to_custom_limits_and_sequence_width() -> None:
+    # Custom 8 KiB limit: 5,959 bytes and 20,000 bytes must both fit every frame.
+    for size in (5959, 20_000):
+        raw = (bytes(range(256)) * (size // 256 + 1))[:size]
+        budget = FrameBudget("blob-session", 8192)
+        frames = list(
+            budget.message_frames(
+                ToolMessage(type="blob", message=raw, meta={"name": "f.bin"}),
+            )
+        )
+        assert frames[-1]["message"]["end"] is True
+        assert all(
+            len(encode_frame(session_message(budget.session_id, "stream", frame)))
+            <= 8192
+            for frame in frames
+        )
+        rebuilt = b"".join(
+            base64.b64decode(frame["message"]["blob"]) for frame in frames
+        )
+        assert rebuilt == raw
+
+    # Sequence digit carry (9 -> 10) with tight meta must still fit every frame.
+    budget = FrameBudget("blob-session", 512)
+    meta = {"pad": "m" * 240}
+    raw = b"x" * 1200
+    frames = list(
+        budget.message_frames(ToolMessage(type="blob", message=raw, meta=meta))
+    )
+    assert len(frames) > 11
+    assert frames[-1]["message"]["end"] is True
+    assert all(
+        len(encode_frame(session_message(budget.session_id, "stream", frame))) <= 512
+        for frame in frames
+    )
+    assert (
+        b"".join(base64.b64decode(frame["message"]["blob"]) for frame in frames) == raw
+    )
+
+    # Empty blob fits when end=True fits, and huge meta fails before frame 0.
+    empty_frames = list(
+        FrameBudget("blob-session", 512).message_frames(
+            ToolMessage(type="blob", message=b"")
+        )
+    )
+    assert len(empty_frames) == 1
+    assert empty_frames[0]["message"]["end"] is True
+    with pytest.raises(ValueError, match="Output exceeds the configured frame limit"):
+        list(
+            FrameBudget("blob-session", 300).message_frames(
+                ToolMessage(type="blob", message=b"abc", meta={"pad": "m" * 250}),
+            )
+        )
+
+    # Raw bytes in dict are preserved; valid multiline base64 decodes; invalid fails.
+    for raw, expected in ((b"test", b"test"), ("YQ==\n", b"a")):
+        parsed = ToolMessage(type="blob", message={"blob": raw}).message
+        assert isinstance(parsed, ToolMessage.BlobMessage)
+        assert parsed.blob == expected
+    with pytest.raises(ValidationError):
+        ToolMessage(type="blob", message={"blob": "abcd!"})
+
+    # Malformed blob_chunk cannot bypass validation via BlobMessage fallback.
+    for bad_chunk in (
+        {"id": "c1", "sequence": "bad", "total_length": 2, "blob": "AP8=", "end": True},
+        {"blob": "AP8="},
+        b"raw",
+    ):
+        with pytest.raises(ValidationError):
+            ToolMessage.model_validate({"type": "blob_chunk", "message": bad_chunk})
+
+    # Empty blob with huge meta exceeds the configured output frame limit.
+    with pytest.raises(ValueError, match="Output exceeds the configured frame limit"):
+        list(
+            FrameBudget("blob-session", 200).message_frames(
+                ToolMessage(type="blob", message=b"", meta={"pad": "m" * 200}),
+            )
+        )

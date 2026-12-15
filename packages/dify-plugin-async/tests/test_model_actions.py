@@ -3,8 +3,13 @@ import sys
 import wave
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+from anyio import Path as AsyncPath
+
+from dify_plugin_async.model_actions import Models
+from dify_plugin_async.session import Session
 
 from .acceptance.forward_actions import prepare
 from .acceptance.forward_stdio import invoke, plugin_process
@@ -24,8 +29,8 @@ import tracemalloc
 tracemalloc.start()
 
 class RecordingSize(ContractSpeechToText):
-    async def _invoke(self, model, credentials, file, user=None):
-        return f"{file.seek(0, 2)} {tracemalloc.get_traced_memory()[0]}"
+    async def _invoke(self, request):
+        return f"{request.file.seek(0, 2)} {tracemalloc.get_traced_memory()[0]}"
 """)
     size = 50 * 1024 * 1024
     with BytesIO() as audio:
@@ -174,3 +179,104 @@ class InspectPrompt({parent}):
         answer, end = await invoke(child, request, "nested")
         assert answer == {"type": "stream", "data": {"num_tokens": 7}}
         assert end == {"type": "end", "data": {}}
+
+
+@pytest.mark.anyio
+async def test_imported_model_must_be_declared_by_provider(tmp_path: Path) -> None:
+    plugin = tmp_path / "contract"
+    prepare(plugin, native=True)
+    path = plugin / "models/provider.yaml"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace("  - text-embedding\n", ""),
+        encoding="utf-8",
+    )
+    request = {
+        "type": "model",
+        "action": "get_ai_model_schemas",
+        "provider": "contract_models",
+        "model_type": "text-embedding",
+        "model": "embed",
+        "user_id": "editor",
+        "credentials": {},
+    }
+    async with plugin_process(Path(sys.executable), plugin) as (child, _):
+        error, end = await invoke(child, request, "undeclared")
+    assert error["data"]["error_type"] == "KeyError"
+    assert end == {"type": "end", "data": {}}
+
+
+@pytest.mark.anyio
+async def test_local_model_subclass_wins_even_when_imported_base_is_bound_later(
+    tmp_path: Path,
+) -> None:
+    plugin = tmp_path / "contract"
+    prepare(plugin, native=True)
+    original = (plugin / "models/implementations.py").read_text(encoding="utf-8")
+    (plugin / "models/implementations.py").write_text(
+        "from dify_plugin_async import OpenAICompatibleEmbedding\n"
+        + original
+        + """
+class PreferredSpeech(ContractSpeechToText):
+    async def _invoke(self, request):
+        return "local-override"
+
+ImportedLater = ContractSpeechToText
+""",
+        encoding="utf-8",
+    )
+    speech_request = {
+        "type": "model",
+        "action": "invoke_speech2text",
+        "provider": "contract_models",
+        "model_type": "speech2text",
+        "model": "echo",
+        "user_id": "editor",
+        "credentials": {},
+        "file": b"audio".hex(),
+    }
+    embed_request = {
+        "type": "model",
+        "action": "invoke_text_embedding",
+        "provider": "contract_models",
+        "model_type": "text-embedding",
+        "model": "embed",
+        "user_id": "editor",
+        "credentials": {},
+        "texts": ["hi"],
+        "input_type": "document",
+    }
+    async with plugin_process(Path(sys.executable), plugin) as (child, _):
+        stream, end = await invoke(child, speech_request, "override")
+        assert stream == {"type": "stream", "data": {"result": "local-override"}}
+        assert end == {"type": "end", "data": {}}
+        # Deeper-MRO imported SDK base must not override a later custom model import.
+        embed, embed_end = await invoke(child, embed_request, "embed")
+        assert embed["type"] == "stream"
+        assert embed_end == {"type": "end", "data": {}}
+
+
+@pytest.mark.anyio
+async def test_speech2text_validates_model_before_creating_temp_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    registry = Models()
+    with pytest.raises(
+        ValueError,
+        match=r"Model `ModelType\.SPEECH2TEXT` not found for provider `missing`",
+    ):
+        async for _ in registry.dispatch(
+            Mock(spec=Session),
+            {
+                "type": "model",
+                "action": "invoke_speech2text",
+                "provider": "missing",
+                "model_type": "speech2text",
+                "model": "echo",
+                "user_id": "editor",
+                "credentials": {},
+                "file": "zz",
+            },
+        ):
+            pass
+    assert [entry async for entry in AsyncPath(tmp_path).iterdir()] == []

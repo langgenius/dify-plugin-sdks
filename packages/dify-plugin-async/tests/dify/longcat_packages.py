@@ -47,6 +47,7 @@ def prepare(
         project.replace(dependency, f'"dify-plugin-async=={version}"')
         + f'\n[tool.uv.sources]\ndify-plugin-async = {{path = "{wheel.name}"}}\n'
     )
+    shutil.copyfile(tests.parents[1] / "uv.lock", migrated / "uv.lock")
     lock_dependencies(migrated)
     build_archives(daemon, root, output, (original.name, published.name, migrated.name))
 

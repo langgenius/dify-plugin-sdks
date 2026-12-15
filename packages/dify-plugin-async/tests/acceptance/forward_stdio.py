@@ -18,7 +18,7 @@ async def _read(process: asyncio.subprocess.Process) -> dict:
     raise EOFError(msg)
 
 
-async def _drain_stdout(process: asyncio.subprocess.Process, *, release: bool) -> None:
+async def drain_stdout(process: asyncio.subprocess.Process, *, release: bool) -> None:
     assert process.stdin
     assert process.stdout
     async with asyncio.timeout(5):
@@ -58,7 +58,7 @@ async def plugin_process(
         try:
             manifest = await startup(process)
             yield process, manifest
-            await _drain_stdout(process, release=release)
+            await drain_stdout(process, release=release)
         except Exception as exc:
             errors.seek(0)
             exc.add_note(errors.read().decode(errors="replace")[-4000:])

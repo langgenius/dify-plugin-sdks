@@ -2,7 +2,15 @@ from collections.abc import Mapping
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    model_validator,
+)
 
 
 class PromptMessageContentType(StrEnum):
@@ -75,9 +83,24 @@ class PromptMessageRole(StrEnum):
 
 class PromptMessage(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
-    role: PromptMessageRole
+    role: PromptMessageRole = Field(frozen=True)
     content: str | list[ContentPart] | None = None
     name: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_role_fields(cls, value: object) -> object:
+        if cls is PromptMessage and isinstance(value, Mapping):
+            role = value.get("role")
+            if role == PromptMessageRole.TOOL:
+                msg = "Use ToolPromptMessage to provide tool_call_id"
+                raise ValueError(msg)
+            if role == PromptMessageRole.ASSISTANT and (
+                "tool_calls" in value or "opaque_body" in value
+            ):
+                msg = "Use AssistantMessage to provide tool_calls or opaque_body"
+                raise ValueError(msg)
+        return value
 
     def is_empty(self) -> bool:
         return not self.content
@@ -93,15 +116,19 @@ class PromptMessage(BaseModel):
 
 
 class UserPromptMessage(PromptMessage):
-    role: PromptMessageRole = PromptMessageRole.USER
+    role: Literal[PromptMessageRole.USER] = Field(PromptMessageRole.USER, frozen=True)
 
 
 class SystemPromptMessage(PromptMessage):
-    role: PromptMessageRole = PromptMessageRole.SYSTEM
+    role: Literal[PromptMessageRole.SYSTEM] = Field(
+        PromptMessageRole.SYSTEM, frozen=True
+    )
 
 
 class DeveloperPromptMessage(PromptMessage):
-    role: PromptMessageRole = PromptMessageRole.DEVELOPER
+    role: Literal[PromptMessageRole.DEVELOPER] = Field(
+        PromptMessageRole.DEVELOPER, frozen=True
+    )
 
 
 type _NullableString = Annotated[
@@ -121,8 +148,12 @@ class AssistantMessage(PromptMessage):
         type: _NullableString
         function: ToolCallFunction
 
-    role: PromptMessageRole = PromptMessageRole.ASSISTANT
-    tool_calls: list[ToolCall] = Field(default_factory=list)
+    role: Literal[PromptMessageRole.ASSISTANT] = Field(
+        PromptMessageRole.ASSISTANT, frozen=True
+    )
+    tool_calls: Annotated[
+        list[ToolCall], BeforeValidator(lambda value: [] if value is None else value)
+    ] = Field(default_factory=list)
     opaque_body: JsonValue = None
 
     def is_empty(self) -> bool:
@@ -133,36 +164,38 @@ AssistantPromptMessage = AssistantMessage
 
 
 class ToolPromptMessage(PromptMessage):
-    role: PromptMessageRole = PromptMessageRole.TOOL
+    role: Literal[PromptMessageRole.TOOL] = Field(PromptMessageRole.TOOL, frozen=True)
     tool_call_id: str
 
     def is_empty(self) -> bool:
         return super().is_empty() and not self.tool_call_id
 
 
-_PROMPT_ROLES = {
-    "assistant": AssistantMessage,
-    "user": UserPromptMessage,
-    "system": SystemPromptMessage,
-    "developer": DeveloperPromptMessage,
-    "tool": ToolPromptMessage,
-}
+type RolePromptMessage = Annotated[
+    UserPromptMessage
+    | SystemPromptMessage
+    | DeveloperPromptMessage
+    | AssistantMessage
+    | ToolPromptMessage,
+    Field(discriminator="role"),
+]
+_PROMPT_MESSAGE = TypeAdapter(
+    RolePromptMessage, config=ConfigDict(hide_input_in_errors=True)
+)
 
 
-def parse_prompt_message(value: Mapping | PromptMessage) -> PromptMessage:
+def parse_prompt_message(value: Mapping[str, object] | PromptMessage) -> PromptMessage:
+    if type(value) is PromptMessage and value.role == PromptMessageRole.ASSISTANT:
+        # Omitting tool_calls becomes null after the daemon's Go round trip.
+        return AssistantMessage(content=value.content, name=value.name)
     if isinstance(value, PromptMessage):
         return value
     if not isinstance(value, Mapping):
         msg = "prompt message must be a PromptMessage or a Mapping"
         raise TypeError(msg)
-    role = value.get("role")
-    model = (
-        _PROMPT_ROLES.get(role, PromptMessage)
-        if isinstance(role, str)
-        else PromptMessage
-    )
-    return model.model_validate(value)
+    return _PROMPT_MESSAGE.validate_python(value)
 
 
-def prompt_message(value: Mapping | PromptMessage) -> dict:
-    return parse_prompt_message(value).model_dump(mode="json")
+type ParsedPromptMessage = Annotated[
+    RolePromptMessage | PromptMessage, BeforeValidator(parse_prompt_message)
+]

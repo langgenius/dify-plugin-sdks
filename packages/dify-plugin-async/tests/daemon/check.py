@@ -52,6 +52,7 @@ def prepare_fixtures(temporary: Path) -> Path:
         f'dependencies = ["dify-plugin-async=={version}"]\n'
         f'[tool.uv.sources]\ndify-plugin-async = {{path = "{wheel.name}"}}\n'
     )
+    shutil.copyfile(package / "uv.lock", materials / "uv.lock")
     lock_dependencies(materials)
     for category in ("tool", "model", "drive"):
         fixture = temporary / category
@@ -88,6 +89,7 @@ def prepare_sync_tool(temporary: Path) -> None:
         '[project]\nname = "sync-tool-fixture"\nversion = "0.1.0"\n'
         'requires-python = ">=3.12"\ndependencies = ["dify-plugin==0.11.1"]\n'
     )
+    shutil.copyfile(tests.parents[2] / "uv.lock", fixture / "uv.lock")
     lock_dependencies(fixture)
 
 

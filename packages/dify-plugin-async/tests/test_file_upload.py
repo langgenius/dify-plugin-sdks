@@ -4,11 +4,39 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from dify_plugin_async import File, Session
+from dify_plugin_async import DifyPluginEnv, File, Session, UploadedFile
 
-from .test_http_calls import respond, vendor
+from .vendor import respond, vendor
 
-pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("_isolated_http_env")]
+pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize(
+    ("mime", "media"),
+    [
+        ("image/png", "image"),
+        ("audio/ogg", "audio"),
+        ("video/mp4", "video"),
+        ("application/pdf", "document"),
+    ],
+)
+def test_app_file_type_comes_from_mime_even_if_the_receipt_specifies_a_type(
+    mime: str, media: str
+) -> None:
+    receipt = {"id": "f", "name": "file", "size": 1, "extension": "", "mime_type": mime}
+    inferred = UploadedFile.model_validate(receipt)
+    explicit = UploadedFile.model_validate({**receipt, "type": "document"})
+    assert inferred.type == media
+    assert explicit.type == "document"
+    assert (
+        inferred.to_app_parameter()
+        == explicit.to_app_parameter()
+        == {
+            "tool_file_id": "f",
+            "transfer_method": "tool_file",
+            "type": media,
+        }
+    )
 
 
 @pytest.mark.parametrize(
@@ -44,6 +72,7 @@ async def test_decode_created_file_receipt(content_type: str, encoding: str) -> 
 
     async with vendor(store) as url:
         session = create_autospec(Session, instance=True)
+        session.config = DifyPluginEnv()
         session.first.return_value = {"url": url}
         uploaded = await File(session).upload("café.txt", b"abc", "text/plain")
 

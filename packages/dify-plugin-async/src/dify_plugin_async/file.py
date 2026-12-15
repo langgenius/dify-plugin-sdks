@@ -4,30 +4,40 @@ import asyncio
 import json
 from enum import StrEnum
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Literal, Self, TypedDict
 
 import httpx2
 from pydantic import BaseModel, ConfigDict, PrivateAttr, model_validator
 
-from .http import request_client
-from .http_content import decode_requests_content
+from .config import DifyPluginEnv
+from .http import decode_requests_content, read_response, request_client
 
 if TYPE_CHECKING:
     from .session import Session
 
 
 async def _file_request(
-    method: Literal["GET", "POST"],
     url: str,
     io_timeout: float,
+    max_bytes: int,
     files: dict[str, tuple[str, bytes, str]] | None = None,
-) -> httpx2.Response:
-    operation = "download" if method == "GET" else "upload"
+) -> tuple[httpx2.Response, bytes]:
+    upload = files is not None
+    method = "POST" if upload else "GET"
+    operation = "upload" if upload else "download"
     try:
-        async with request_client(
-            requests_defaults=method == "POST", target_url=url
-        ) as client:
-            return await client.request(method, url, timeout=io_timeout, files=files)
+        async with (
+            request_client(requests_defaults=upload, target_url=url) as client,
+            client.stream(method, url, timeout=io_timeout, files=files) as response,
+        ):
+            success = (
+                response.status_code == HTTPStatus.CREATED
+                if upload
+                else response.is_success
+            )
+            if success:
+                msg = "File response exceeds the configured byte limit"
+                return response, await read_response(response, max_bytes, msg)
     except (httpx2.UnsupportedProtocol, httpx2.InvalidURL):
         failure = ValueError(
             f"File {operation} requires an HTTP(S) URL. Check FILES_URL."
@@ -36,6 +46,17 @@ async def _file_request(
         failure = type(exc)(
             f"File {operation} failed ({type(exc).__name__})",
             request=httpx2.Request(method, ""),
+        )
+    else:
+        msg = f"File {operation} returned HTTP {response.status_code}"
+        if upload:
+            raise ValueError(msg)
+        # Location and response bodies can contain a second signed URL.
+        request = httpx2.Request("GET", "")
+        raise httpx2.HTTPStatusError(
+            msg,
+            request=request,
+            response=httpx2.Response(response.status_code, request=request),
         )
     # Leave the handler before raising so its signed URL is absent from __context__.
     raise failure
@@ -49,6 +70,15 @@ class FileType(StrEnum):
     CUSTOM = "custom"
 
 
+type MediaType = Literal["image", "audio", "video", "document"]
+
+
+class FileParameter(TypedDict):
+    tool_file_id: str
+    transfer_method: Literal["tool_file"]
+    type: MediaType
+
+
 class InputFile(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
     dify_model_identity: Literal["__dify__file__"] = "__dify__file__"
@@ -60,36 +90,23 @@ class InputFile(BaseModel):
     size: int | None = None
     _content: bytes | None = PrivateAttr(default=None)
     _lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
-    _timeout: float = PrivateAttr(default=5)
+    _config: DifyPluginEnv | None = PrivateAttr(default=None)
 
     async def read(self) -> bytes:
+        from .session import active_config  # ruff: ignore[import-outside-top-level]
+
         async with self._lock:
             if self._content is None:
-                response = await _file_request("GET", self.url, self._timeout)
-                if not response.is_success:
-                    # Location and response bodies can contain a second signed URL.
-                    request = httpx2.Request("GET", "")
-                    msg = f"File download returned HTTP {response.status_code}"
-                    raise httpx2.HTTPStatusError(
-                        msg,
-                        request=request,
-                        response=httpx2.Response(response.status_code, request=request),
-                    )
-                self._content = response.content
+                config = self._config or active_config()
+                _, self._content = await _file_request(
+                    self.url, config.HTTPX_TIMEOUT, config.MAX_INPUT_FRAME_BYTES
+                )
             return self._content
 
 
-def file_parameter(value: dict, timeout: float | None) -> InputFile:
-    file = InputFile(
-        url=value["url"],
-        type=FileType(value.get("type")),
-        filename=value.get("filename"),
-        extension=value.get("extension"),
-        mime_type=value.get("mime_type"),
-        size=value.get("size"),
-    )
-    if timeout is not None:
-        file._timeout = timeout  # ruff: ignore[private-member-access]
+def file_parameter(value: dict[str, object], config: DifyPluginEnv | None) -> InputFile:
+    file = InputFile.model_validate(value)
+    file._config = config  # ruff: ignore[private-member-access]
     return file
 
 
@@ -109,7 +126,7 @@ class UploadedFile(BaseModel):
             self.type = self._media_type()
         return self
 
-    def _media_type(self) -> Literal["image", "audio", "video", "document"]:
+    def _media_type(self) -> MediaType:
         match self.mime_type.partition("/")[0]:
             case "image":
                 return "image"
@@ -120,7 +137,7 @@ class UploadedFile(BaseModel):
             case _:
                 return "document"
 
-    def to_app_parameter(self) -> dict:
+    def to_app_parameter(self) -> FileParameter:
         return {
             "tool_file_id": self.id,
             "transfer_method": "tool_file",
@@ -145,12 +162,12 @@ class FileUpload:
         if not isinstance(url, str) or not url:
             msg = "upload file failed, could not get signed url"
             raise Exception(msg)
-        response = await _file_request(
-            "POST", url, 10, {"file": (filename, content, mimetype)}
+        response, data = await _file_request(
+            url,
+            10,
+            self._session.config.MAX_INPUT_FRAME_BYTES,
+            {"file": (filename, content, mimetype)},
         )
-        if response.status_code != HTTPStatus.CREATED:
-            msg = f"File upload returned HTTP {response.status_code}"
-            raise ValueError(msg)
         return UploadedFile.model_validate(
-            json.loads(decode_requests_content(response, response.content))
+            json.loads(decode_requests_content(response, data))
         )

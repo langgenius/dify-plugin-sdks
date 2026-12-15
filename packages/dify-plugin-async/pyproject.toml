@@ -16,6 +16,7 @@ dependencies = [
     "pydantic-settings>=2.16.4,<3",
     "pyyaml>=6.0.4",
     "tiktoken>=0.14.0,<1",
+    "uvicorn>=0.35,<1",
     "werkzeug>=3.1.9,<4",
 ]
 
@@ -24,13 +25,19 @@ requires = ["uv_build~=0.13.13"]
 build-backend = "uv_build"
 
 [dependency-groups]
-dev = ["pytest>=9.2.0", "pytest-cov>=7.1.0", "pytest-timeout>=2.4.0", "trustme>=1.2.1"]
+dev = [
+    "hypothesis>=6.130,<7",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "pytest-timeout>=2.4.0",
+    "trustme>=1.2.1",
+]
 
 [tool.pytest]
 testpaths = ["tests"]
 addopts = ["--strict-config", "--strict-markers"]
 timeout = "30"
-filterwarnings = ["error::ResourceWarning", "error::pytest.PytestUnraisableExceptionWarning"]
+filterwarnings = ["error::ResourceWarning", "error::pytest.PytestUnraisableExceptionWarning", "error::pytest.PytestUnhandledThreadExceptionWarning"]
 
 [tool.coverage.run]
 branch = true
@@ -45,4 +52,4 @@ extend = "../../pyproject.toml"
 # The package builders run git, uv and Go from PATH in a temporary directory.
 "tests/{daemon/check,dify/longcat_packages}.py" = ["suspicious-subprocess-import", "subprocess-without-shell-equals-true", "start-process-with-partial-path"]
 # Callers own and close these async generators in the same request task.
-"{src/dify_plugin_async/{agent,datasource_actions,endpoint,model,model_actions,model_modal,openai_compatible,openai_model_types,registration,trigger},tests/plugin/{tool/actions,agent/agents/echo}}.py" = ["yield-in-context-manager-in-async-generator"]
+"{src/dify_plugin_async/{agent,datasource_actions,endpoint,openai_compatible,openai_model_types,session,tool_actions},tests/plugin/{tool/actions,agent/agents/echo}}.py" = ["yield-in-context-manager-in-async-generator"]

@@ -2,23 +2,35 @@ import asyncio
 import gzip
 import json
 import sqlite3
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Iterator, Mapping
 from contextvars import ContextVar
 from threading import Event, get_ident
 from typing import Self
+from unittest.mock import Mock
 
 import pytest
-from werkzeug import Response
+from werkzeug import Request, Response
+from werkzeug.routing import Rule
 
-from dify_plugin_async import call_on_close_in_worker
+from dify_plugin_async import (
+    Endpoint,
+    SessionClosedError,
+    call_on_close_in_worker,
+)
+from dify_plugin_async.endpoint import Endpoints
+from dify_plugin_async.errors import ChannelClosedError
+from dify_plugin_async.frames import encode_frame, session_message
 from dify_plugin_async.http_message import (
     decode_request,
     encode_response,
     response_chunks,
 )
+from dify_plugin_async.plugin import Output
+from dify_plugin_async.plugin import Request as PluginRequest
 from dify_plugin_async.workers import run_blocking
 
 from .conftest import _run_plugin
+from .sessions import action_session
 from .wire import receive, results, send
 
 pytestmark = pytest.mark.anyio
@@ -133,6 +145,89 @@ async def test_endpoint_routes_bodies_and_errors(
     assert error["type"] == "error"
     assert error["data"]["error_type"] == "OSError"
     assert error["data"]["message"] == "upstream ended"
+
+
+async def test_cancelled_endpoint_keeps_cleanup_details_out_of_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    started = asyncio.Event()
+
+    class Handler(Endpoint):
+        async def _invoke(
+            self, r: Request, values: Mapping, settings: Mapping
+        ) -> Response:
+            del r, values, settings
+            started.set()
+            try:
+                return await asyncio.Future()
+            except asyncio.CancelledError as exc:
+                msg = "cleanup failed with private token"
+                raise OSError(msg) from exc
+
+    endpoints = Endpoints()
+    endpoints.routes.add(Rule("/", endpoint=Handler))
+    request = PluginRequest(action_session("cancelled"), wire_bytes=1)
+    data = endpoint_call("cancelled", "/")["data"]
+    output = Mock(spec=Output)
+    task = asyncio.create_task(
+        request.run(Mock(dispatch=endpoints.dispatch), data, output)
+    )
+    await started.wait()
+    request.cancel("stopped")
+    error = await task
+    assert isinstance(error, asyncio.CancelledError)
+    assert str(error) == "stopped"
+    output.send.assert_not_awaited()
+    assert "OSError during cancellation cleanup" in caplog.text
+    assert "private token" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "endpoint_process", [{"MAX_OUTPUT_FRAME_BYTES": "4096"}], indirect=True
+)
+async def test_endpoint_preserves_fitting_chunks_and_splits_oversize_chunks(
+    endpoint_process: asyncio.subprocess.Process,
+) -> None:
+    session_id = '下载"\\' * 8
+    envelope = {
+        "event": "session",
+        "session_id": session_id,
+        "data": {"type": "stream", "data": {"result": ""}},
+    }
+    empty_line = json.dumps(
+        envelope, ensure_ascii=False, separators=(",", ":")
+    ).encode()
+    capacity = (4096 - len(empty_line) - len(b"\n\n")) // 2
+    fitting = bytes(range(256)) * 8
+    fitting = fitting[:capacity]
+    large = fitting + b"!"
+    blocks = [b"start", b"", fitting, large, b"end"]
+    await send(
+        endpoint_process,
+        endpoint_call(
+            session_id,
+            "/streams/chunks",
+            settings={"chunks": [b.hex() for b in blocks]},
+        ),
+    )
+    head, *body, end = (await results(endpoint_process, session_id))[session_id]
+    assert head == {
+        "type": "stream",
+        "data": {
+            "status": 206,
+            "headers": {"Content-Type": "application/octet-stream"},
+        },
+    }
+    assert end == {"type": "end", "data": {}}
+    assert all(frame["type"] == "stream" for frame in body)
+    assert [bytes.fromhex(frame["data"]["result"]) for frame in body] == [
+        b"start",
+        b"",
+        fitting,
+        fitting,
+        b"!",
+        b"end",
+    ]
 
 
 async def test_multipart_files_and_cancelled_stream_are_closed(
@@ -270,23 +365,44 @@ async def test_cancelled_sync_iterator_closes_after_its_pending_read() -> None:
 @pytest.mark.parametrize(
     "endpoint_process", [{"MAX_OUTPUT_FRAME_BYTES": "4096"}], indirect=True
 )
-async def test_oversize_endpoint_stops_reading_and_accepts_next_call(
+async def test_oversize_endpoint_spills_to_chunks_and_rejects_oversize_headers(
     endpoint_process: asyncio.subprocess.Process,
 ) -> None:
     await send(endpoint_process, endpoint_call("batch", "/streams/batch"))
-    error, end = (await results(endpoint_process, "batch"))["batch"]
-    assert error["type"] == "error"
-    assert error["data"]["message"] == "Output exceeds the configured frame limit"
-    assert end["type"] == "end"
+    head, *body, end = (await results(endpoint_process, "batch"))["batch"]
+    assert head["data"]["status"] == 200
+    assert end == {"type": "end", "data": {}}
+    assert b"".join(bytes.fromhex(frame["data"]["result"]) for frame in body) == bytes(
+        16 * 512
+    )
     await send(
         endpoint_process,
-        endpoint_call("inspect", "/echo/1", method="POST", settings={"inspect": True}),
+        endpoint_call("small-file", "/streams/file", settings={"size": 1000}),
     )
-    state = (await results(endpoint_process, "inspect"))["inspect"][0]["data"]["result"]
-    assert json.loads(bytes.fromhex(state))["closed"] == ["read"] * 5 + [
-        "iterator",
-        "response",
-    ]
+    single, end = (await results(endpoint_process, "small-file"))["small-file"]
+    assert single["data"]["status"] == 200
+    assert len(bytes.fromhex(single["data"]["result"])) == 1000
+    assert end == {"type": "end", "data": {}}
+    await send(
+        endpoint_process,
+        endpoint_call("large-file", "/streams/file", settings={"size": 5000}),
+    )
+    fhead, *fbody, fend = (await results(endpoint_process, "large-file"))["large-file"]
+    assert fhead["data"]["status"] == 200
+    assert len(fbody) > 1
+    assert (
+        bytes.fromhex("".join(f["data"]["result"] for f in fbody))
+        == (bytes(range(256)) * (5000 // 256 + 1))[:5000]
+    )
+    assert fend == {"type": "end", "data": {}}
+    await send(
+        endpoint_process,
+        endpoint_call("bighead", "/streams/bighead", settings={"header_size": 4096}),
+    )
+    error, end = (await results(endpoint_process, "bighead"))["bighead"]
+    assert error["type"] == "error"
+    assert "Output exceeds the configured frame limit" in error["data"]["message"]
+    assert end == {"type": "end", "data": {}}
     payload = bytes(1900)
     await send(
         endpoint_process,
@@ -296,7 +412,7 @@ async def test_oversize_endpoint_stops_reading_and_accepts_next_call(
     )
     healthy, end = (await results(endpoint_process, "healthy"))["healthy"]
     assert bytes.fromhex(healthy["data"]["result"]) == payload
-    assert end["type"] == "end"
+    assert end == {"type": "end", "data": {}}
 
 
 async def test_oversize_trigger_stops_and_closes_async_body() -> None:
@@ -444,17 +560,22 @@ async def test_concurrent_sync_bodies_keep_their_cursors_and_close_once() -> Non
 
 
 @pytest.mark.parametrize("use_get_data", [True, False])
-@pytest.mark.parametrize("use_cursor", [True, False])
+@pytest.mark.parametrize("source", ["bytes", "cursor", "container", "async"])
 async def test_trigger_honors_custom_werkzeug_encoding(
-    monkeypatch: pytest.MonkeyPatch, use_get_data: bool, use_cursor: bool
+    monkeypatch: pytest.MonkeyPatch, use_get_data: bool, source: str
 ) -> None:
+    request_id = ContextVar("request_id")
+    request_id.set("trigger")
+
     class Custom(Response):
         pass
 
     def iter_encoded(response: Response) -> Iterator[bytes]:
+        assert request_id.get() == "trigger"
         yield gzip.compress(b"".join(Response.iter_encoded(response)), mtime=0)
 
     def get_data(response: Response, as_text: bool = False) -> bytes | str:
+        assert request_id.get() == "trigger"
         body = gzip.compress(Response.get_data(response), mtime=0)
         return body.decode() if as_text else body
 
@@ -462,18 +583,28 @@ async def test_trigger_honors_custom_werkzeug_encoding(
         monkeypatch.setattr(Custom, "get_data", get_data)
     else:
         monkeypatch.setattr(Custom, "iter_encoded", iter_encoded)
+
+    async def pieces() -> AsyncGenerator[bytes, None]:
+        yield b"a"
+        await asyncio.sleep(0)
+        yield b"b"
+
     rows = Rows()
-    response = Custom(
-        rows if use_cursor else b"accepted", headers={"Content-Encoding": "gzip"}
-    )
+
+    class Container:
+        def __iter__(self) -> Iterator[bytes]:
+            return rows
+
+    data = {
+        "bytes": b"ab",
+        "cursor": rows,
+        "container": Container(),
+        "async": pieces(),
+    }[source]
+    response = Custom(data, headers={"Content-Encoding": "gzip"})
     headers, body = bytes.fromhex(await encode_response(response)).split(b"\r\n\r\n", 1)
-    decoded = gzip.decompress(body)
-    if use_cursor and not use_get_data:
-        # Werkzeug runs iter_encoded to materialize a streamed response and once
-        # more to build get_data's return value.
-        decoded = gzip.decompress(decoded)
-    assert decoded == (b"ab" if use_cursor else b"accepted")
-    assert rows.closed is use_cursor
+    assert gzip.decompress(body) == b"ab"
+    assert rows.closed == (source in {"cursor", "container"})
     assert b"Content-Encoding: gzip" in headers
     assert f"Content-Length: {len(body)}".encode() in headers
 
@@ -713,3 +844,168 @@ async def test_cancelled_worker_cleanup_retains_its_error_and_original_callback(
         await task
     assert failure.value.__cause__ is error
     assert events == ["ordinary"]
+
+
+@pytest.mark.parametrize(
+    ("method", "status"), [("GET", 204), ("GET", 205), ("GET", 304), ("HEAD", 200)]
+)
+async def test_bodyless_endpoint_closes_without_consuming_stream(
+    method: str, status: int
+) -> None:
+    events = []
+
+    class Body:
+        async def __aiter__(self) -> AsyncGenerator[bytes, None]:
+            events.append("read")
+            yield b"not sent"
+
+        async def aclose(self) -> None:
+            events.append("closed")
+            await asyncio.sleep(0)
+
+    class NoBody(Endpoint):
+        async def _invoke(
+            self, r: Request, values: Mapping, settings: Mapping
+        ) -> Response:
+            del r, values, settings
+            response = Response(Body(), status=status)
+            response.call_on_close(lambda: events.append("response"))
+            return response
+
+    endpoints = Endpoints()
+    endpoints.routes.add(Rule("/", methods=["GET"], endpoint=NoBody))
+    session = action_session("empty")
+    request = endpoint_call("empty", "/", method=method)
+    (head,) = [part async for part in endpoints.dispatch(session, request["data"])]
+    assert head["status"] == status
+    if status == 205:
+        assert head["headers"]["Content-Length"] == "0"
+    assert "result" not in head
+    assert events == ["closed", "response"]
+
+
+async def test_endpoint_empty_tight_head_stays_single_frame_and_propagates_closed() -> (
+    None
+):
+    raw_req = b"GET /test HTTP/1.1\r\nHost: local\r\n\r\n".hex()
+    call_data = {
+        "action": "invoke_endpoint",
+        "raw_http_request": raw_req,
+        "settings": {},
+    }
+
+    def run_endpoint(
+        handler: type[Endpoint], limit: int, sid: str = "ep"
+    ) -> AsyncGenerator[dict, None]:
+        endpoints = Endpoints()
+        endpoints.routes.add(Rule("/test", methods=["GET"], endpoint=handler))
+        session = action_session(sid, limit)
+        return endpoints.dispatch(session, call_data)
+
+    class EmptyEndpoint(Endpoint):
+        async def _invoke(
+            self, r: Request, values: Mapping, settings: Mapping
+        ) -> Response:
+            del r, values, settings
+            return Response(b"")
+
+    sample_head = {
+        "status": 200,
+        "headers": {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Content-Length": "0",
+        },
+    }
+    head_len = len(encode_frame(session_message("ep", "stream", sample_head)))
+    tight_limit = head_len + 4
+    frames = [frame async for frame in run_endpoint(EmptyEndpoint, tight_limit)]
+    assert len(frames) == 1
+    assert frames[0]["status"] == 200
+    assert "result" not in frames[0]
+    assert len(encode_frame(session_message("ep", "stream", frames[0]))) <= tight_limit
+
+    class BigChunkEndpoint(Endpoint):
+        async def _invoke(
+            self, r: Request, values: Mapping, settings: Mapping
+        ) -> Response:
+            del r, values, settings
+            return Response(b"a" * 200)
+
+    # First chunk overflows head budget while buffered is empty -> clean head + chunks.
+    spill_limit = head_len + 40
+    spilled = [frame async for frame in run_endpoint(BigChunkEndpoint, spill_limit)]
+    assert spilled[0]["status"] == 200
+    assert "result" not in spilled[0]
+    assert all(frame["result"] for frame in spilled[1:])
+    assert b"".join(bytes.fromhex(f["result"]) for f in spilled[1:]) == b"a" * 200
+    assert all(
+        len(encode_frame(session_message("ep", "stream", frame))) <= spill_limit
+        for frame in spilled
+    )
+
+    def closed_endpoint(error: Exception) -> type[Endpoint]:
+        class ClosedEndpoint(Endpoint):
+            async def _invoke(
+                self, r: Request, values: Mapping, settings: Mapping
+            ) -> Response:
+                del r, values, settings
+                raise error
+
+        return ClosedEndpoint
+
+    for exc_type in (SessionClosedError, ChannelClosedError):
+        with pytest.raises(exc_type):
+            async for _ in run_endpoint(closed_endpoint(exc_type("closed")), 4096):
+                pass
+
+    with pytest.RaisesGroup(SessionClosedError):
+        async for _ in run_endpoint(
+            closed_endpoint(ExceptionGroup("g", [SessionClosedError("closed")])), 4096
+        ):
+            pass
+
+    for group in (
+        ExceptionGroup("channel", [ChannelClosedError("down")]),
+        ExceptionGroup("mixed", [ChannelClosedError("down"), ValueError("boom")]),
+    ):
+        with pytest.RaisesGroup(ChannelClosedError):
+            async for _ in run_endpoint(closed_endpoint(group), 4096):
+                pass
+
+
+async def test_encode_response_encoded_iterable_close_order_and_negative_budget() -> (
+    None
+):
+    order: list[str] = []
+
+    class ClosableIterable:
+        def __iter__(self) -> Iterator[bytes]:
+            order.append("iter")
+            yield b"payload"
+
+        def close(self) -> None:
+            order.append("body")
+
+    class CustomResponse(Response):
+        def iter_encoded(self) -> Iterator[bytes]:
+            return iter(self.response)
+
+    response = CustomResponse(ClosableIterable())
+    call_on_close_in_worker(response, lambda: order.append("worker"))
+    response.call_on_close(lambda: order.append("response"))
+    encoded = await encode_response(response)
+    assert bytes.fromhex(encoded).endswith(b"payload")
+    assert order == ["iter", "body", "worker", "response"]
+
+    iterated = False
+
+    class NeverIter:
+        def __iter__(self) -> Iterator[bytes]:
+            nonlocal iterated
+            iterated = True
+            yield b"x"
+
+    rejected = Response(NeverIter())
+    with pytest.raises(ValueError, match="Output exceeds the configured frame limit"):
+        await encode_response(rejected, max_frame_bytes=-1)
+    assert not iterated

@@ -6,7 +6,7 @@ import pytest
 
 from dify_plugin_async import OpenAICompatibleLLM
 
-from .test_http_calls import model_call, respond, vendor
+from .vendor import model_call, respond, vendor
 from .wire import results, send
 
 pytestmark = pytest.mark.anyio

@@ -5,12 +5,21 @@ import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import BinaryIO
 
 import pytest
 
-from dify_plugin_async import DifyPluginEnv
-from dify_plugin_async.plugin import ChannelClosedError, Output
+from dify_plugin_async import (
+    DifyPluginEnv,
+    Plugin,
+    Session,
+    SessionClosedError,
+)
+from dify_plugin_async import plugin as plugin_module
+from dify_plugin_async.frames import Frame, SessionMessage
+from dify_plugin_async.plugin import ChannelClosedError, Output, Request
+from dify_plugin_async.session import BufferBudget
 
 from .wire import call, receive, reply, results, send, startup
 
@@ -210,7 +219,7 @@ async def test_task_group_errors_report_child_types_and_locations(
     source = tmp_path / "inventory.py"
     source.write_text("""
 import asyncio
-from dify_plugin_async import DifyPluginEnv, Plugin
+from dify_plugin_async import DifyPluginEnv, Plugin, SessionClosedError
 
 formatted = []
 
@@ -290,14 +299,14 @@ plugin.run()
 async def test_reverse_calls_from_a_finished_request_cannot_follow_end() -> None:
     program = """
 import asyncio
-from dify_plugin_async import Plugin
+from dify_plugin_async import Plugin, SessionClosedError
 
 background = set()
 
 async def late(session):
     try:
         await session.storage.set("late", b"finished")
-    except (RuntimeError, ConnectionError):
+    except SessionClosedError:
         pass
 
 async def dispatch(session, data):
@@ -336,7 +345,7 @@ async def test_local_cancellation_preserves_the_first_chunk_and_terminal_error(
 ) -> None:
     program = """
 import asyncio
-from dify_plugin_async import DifyPluginEnv, Plugin
+from dify_plugin_async import DifyPluginEnv, Plugin, SessionClosedError
 
 plugin = Plugin(DifyPluginEnv(MAX_WORKER=2, MAX_INVOCATION_TIMEOUT=0.5))
 ready = asyncio.Event()
@@ -365,7 +374,7 @@ async def dispatch(session, data):
         if params["mode"] == "cleanup":
             try:
                 await session.storage.delete("temporary")
-            except RuntimeError as exc:
+            except SessionClosedError as exc:
                 raise LookupError("private cleanup detail") from exc
 
 plugin.registration.dispatch = dispatch
@@ -402,7 +411,7 @@ plugin.run()
 
 async def test_eof_flushes_rejections_and_closes_reverse_calls() -> None:
     program = """
-from dify_plugin_async import Plugin
+from dify_plugin_async import Plugin, SessionClosedError
 
 async def dispatch(session, data):
     try:
@@ -410,7 +419,7 @@ async def dispatch(session, data):
     finally:
         try:
             await session.storage.get("cleanup")
-        except RuntimeError:
+        except SessionClosedError:
             pass
 
 plugin = Plugin()
@@ -428,6 +437,7 @@ plugin.run()
         for frames in events.values():
             assert [frame["type"] for frame in frames] == ["error", "end"]
         assert events["active"][0]["data"]["error_type"] == "CancelledError"
+        assert events["active"][0]["data"]["message"] == "Plugin input closed"
         assert all(
             events[key][0]["data"]["error_type"] == "BufferError" for key in rejected
         )
@@ -453,21 +463,22 @@ assert not any(plugin.cancel(key) for key in ("one", "two", "three"))
 
 async def test_restarted_connection_releases_bytes_for_an_unstarted_request() -> None:
     program = """
-from dify_plugin_async import DifyPluginEnv, Plugin
+from dify_plugin_async import DifyPluginEnv, Plugin, SessionClosedError
 
 plugin = Plugin(DifyPluginEnv(MAX_ACTIVE_REQUEST_BYTES=1024))
-route = plugin._route
+from dify_plugin_async.plugin import Connection
+route = Connection._route
 
 def break_connection(*args):
     assert route(*args) is None
     raise ConnectionResetError("connection lost after admission")
 
-plugin._route = break_connection
+Connection._route = break_connection
 try:
     plugin.run()
 except* ConnectionResetError:
     pass
-plugin._route = route
+Connection._route = route
 plugin.run()
 """
     async with _run_plugin(program) as child:
@@ -511,6 +522,7 @@ asyncio.run(main())
         error, end = (await results(child, key))[key]
         assert error["type"] == "error"
         assert error["data"]["error_type"] == "CancelledError"
+        assert error["data"]["message"] == "Plugin server cancelled"
         assert end["type"] == "end"
 
 
@@ -542,12 +554,12 @@ async def _pipe() -> AsyncGenerator[
             await writer.wait_closed()
 
 
-@pytest.mark.parametrize("mode", ["yield", "return"])
+@pytest.mark.parametrize("mode", ["yield", "return", "taskgroup"])
 async def test_self_cancel_while_a_peer_holds_the_writer(mode: str) -> None:
     program = """
 import asyncio
 import sys
-from dify_plugin_async import DifyPluginEnv, Plugin
+from dify_plugin_async import DifyPluginEnv, Plugin, SessionClosedError
 
 async def dispatch(session, data):
     if session.session_id == "peer":
@@ -556,6 +568,10 @@ async def dispatch(session, data):
     assert plugin.cancel(session.session_id)
     mode = data["tool_parameters"]["mode"]
     try:
+        if mode == "taskgroup":
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(asyncio.Event().wait())
+                yield {"late": True}
         if mode == "yield":
             yield {"late": True}
     finally:
@@ -642,3 +658,363 @@ async def test_slow_pipe_keeps_delivering_while_progress_continues() -> None:
                 await asyncio.to_thread(sink.read, min(size - len(received), 8192))
             )
         assert json.loads(received) == {"value": value}
+
+
+@pytest.mark.parametrize("release_first", [False, True])
+async def test_closed_session_never_writes_queued_reverse_invoke_in_taskgroup(
+    release_first: bool,
+) -> None:
+    async with _pipe() as (sink, writer, _):
+        config = DifyPluginEnv()
+        async with asyncio.TaskGroup() as connection:
+            output = Output(writer, config, connection)
+            frame = Frame(event="request", session_id="loopback", data={})
+            session: Session
+
+            async def send_reverse(message: SessionMessage) -> None:
+                await output.send(message, guard=session.require_open)
+
+            session = Session(frame, send_reverse, config, BufferBudget(65536))
+            request = Request(session, 0)
+            child_started = asyncio.Event()
+
+            async def child() -> None:
+                child_started.set()
+                await session.storage.set("test", b"1")
+
+            async def handler() -> None:
+                async with asyncio.TaskGroup() as children:
+                    children.create_task(child())
+                    await asyncio.Future()
+
+            await output._lock.acquire()
+            request.task = asyncio.create_task(handler())
+            await child_started.wait()
+            if release_first:
+                output._lock.release()
+                request.cancel("local cancellation")
+            else:
+                request.cancel("local cancellation")
+                output._lock.release()
+            assert session.is_closed
+            if release_first:
+                with pytest.RaisesGroup(SessionClosedError):
+                    await request.task
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await request.task
+        writer.close()
+        await writer.wait_closed()
+        assert await asyncio.to_thread(sink.read) == b""
+
+
+async def test_gather_sibling_failure_blocks_queued_reverse_write() -> None:
+    program = """
+import asyncio
+import sys
+from dify_plugin_async import DifyPluginEnv, Plugin, SessionClosedError
+
+peer_started = asyncio.Event()
+writer_session = None
+
+async def dispatch(session, data):
+    global writer_session
+    if session.session_id == "peer":
+        peer_started.set()
+        yield {"text": "x" * (256 * 1024)}
+        return
+    writer_session = session
+    await peer_started.wait()
+    async def write():
+        await session.storage.set("k", b"v")
+    async def fail():
+        while not session._pending:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        raise ValueError("sibling boom")
+    await asyncio.gather(write(), fail())
+    yield {}
+
+async def main():
+    plugin = Plugin(DifyPluginEnv(MAX_WORKER=2))
+    plugin.registration.dispatch = dispatch
+    serving = asyncio.create_task(plugin.serve())
+    while writer_session is None or not writer_session.is_closed:
+        await asyncio.sleep(0)
+    sys.stderr.write("closed\\n")
+    sys.stderr.flush()
+    await serving
+
+asyncio.run(main())
+"""
+    async with _run_plugin(program) as child:
+        assert child.stdout
+        assert child.stdin
+        assert child.stderr
+        child.stdout._transport.pause_reading()
+        try:
+            await send(child, call("peer"), call("writer"))
+            assert await child.stderr.readline() == b"closed\n"
+        finally:
+            child.stdout._transport.resume_reading()
+        events = await results(child, "peer", "writer")
+        assert [frame["type"] for frame in events["writer"]] == ["error", "end"]
+        assert events["writer"][0]["data"]["message"] == "sibling boom"
+        assert [frame["type"] for frame in events["peer"]] == ["stream", "end"]
+        child.stdin.close()
+
+
+async def test_taskgroup_cancel_does_not_log_spurious_session_closed_warning() -> None:
+    program = """
+import asyncio
+from dify_plugin_async import DifyPluginEnv, Plugin, SessionClosedError
+
+plugin = Plugin(DifyPluginEnv(MAX_WORKER=2))
+ready = asyncio.Event()
+
+async def dispatch(session, data):
+    if session.session_id == "stopper":
+        await ready.wait()
+        plugin.cancel("worker")
+        yield {"stopped": True}
+        return
+    async with asyncio.TaskGroup() as children:
+        async def wait_storage():
+            ready.set()
+            await session.storage.get("never")
+        children.create_task(wait_storage())
+        await asyncio.Future()
+    yield {}
+
+plugin.registration.dispatch = dispatch
+plugin.run()
+"""
+    async with _run_plugin(program) as child:
+        assert child.stdin
+        assert child.stderr
+        await send(child, call("worker"))
+        assert (await receive(child))["data"]["type"] == "invoke"
+        await send(child, call("stopper"))
+        events = await results(child, "worker", "stopper")
+        assert events["worker"][0]["data"]["error_type"] == "CancelledError"
+        child.stdin.close()
+        assert await child.stderr.read() == b""
+
+
+async def test_oversize_session_id_and_tiny_error_limit_keep_connection_alive() -> None:
+    program = """
+from dify_plugin_async import DifyPluginEnv, Plugin, SessionClosedError
+
+async def dispatch(session, data):
+    if session.session_id.startswith("boom"):
+        raise ValueError("x" * 4000)
+    yield {"ok": 1}
+
+plugin = Plugin(DifyPluginEnv(MAX_OUTPUT_FRAME_BYTES=2048))
+plugin.registration.dispatch = dispatch
+plugin.run()
+"""
+    async with _run_plugin(program) as child:
+        assert child.stdin
+        await send(child, call("s" * 2100))
+        rejected = await receive(child)
+        assert rejected["event"] == "error"
+        assert rejected["session_id"] is None
+        assert "Session ID exceeds" in rejected["data"]["error"]
+        # Session ID fits in minimal error+end, leaving too little room for summary.
+        tight_id = "boom-" + ("a" * 1900)
+        await send(child, call(tight_id))
+        error, end = (await results(child, tight_id))[tight_id]
+        assert error == {
+            "type": "error",
+            "data": {"error_type": "Error", "message": "", "args": {}},
+        }
+        assert end == {"type": "end", "data": {}}
+        await send(child, call("ok"))
+        stream, end = (await results(child, "ok"))["ok"]
+        assert stream == {"type": "stream", "data": {"ok": 1}}
+        assert end == {"type": "end", "data": {}}
+        child.stdin.close()
+
+
+async def test_cancelling_serve_delivers_queued_end_for_finishing_request() -> None:
+    program = """
+import asyncio
+import sys
+from dify_plugin_async import DifyPluginEnv, Plugin, SessionClosedError
+
+async def main():
+    peer_started = asyncio.Event()
+
+    async def dispatch(session, data):
+        if session.session_id == "peer":
+            peer_started.set()
+            yield {"text": "x" * (256 * 1024)}
+            return
+        await peer_started.wait()
+        return
+        yield {}
+
+    plugin = Plugin(DifyPluginEnv(MAX_WORKER=2))
+    plugin.registration.dispatch = dispatch
+    serving = asyncio.create_task(plugin.serve())
+    while (
+        plugin._connection is None
+        or "finisher" not in plugin._connection.requests
+        or not plugin._connection.requests["finisher"].finishing
+    ):
+        await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    serving.cancel()
+    await asyncio.sleep(0)
+    sys.stderr.write("cancelled\\n")
+    sys.stderr.flush()
+    try:
+        await serving
+    except asyncio.CancelledError:
+        return
+    raise AssertionError("serve did not propagate cancellation")
+
+asyncio.run(main())
+"""
+    async with _run_plugin(program) as child:
+        assert child.stdout
+        assert child.stderr
+        child.stdout._transport.pause_reading()
+        try:
+            await send(child, call("peer"), call("finisher"))
+            assert await child.stderr.readline() == b"cancelled\n"
+        finally:
+            child.stdout._transport.resume_reading()
+        events = await results(child, "peer", "finisher")
+        assert events["finisher"] == [{"type": "end", "data": {}}]
+        assert events["peer"][-1] == {"type": "end", "data": {}}
+
+
+def test_session_closed_error_is_not_channel_closed_error() -> None:
+    assert issubclass(SessionClosedError, ConnectionError)
+    assert not issubclass(SessionClosedError, ChannelClosedError)
+
+
+async def test_serve_cancel_with_concurrent_channel_closed_propagates_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = asyncio.Event()
+
+    @asynccontextmanager
+    async def fake_stdio(
+        _config: DifyPluginEnv,
+    ) -> AsyncGenerator[tuple[asyncio.StreamReader, asyncio.StreamWriter], None]:
+        async with _pipe() as (_, writer, _):
+            yield asyncio.StreamReader(), writer
+
+    monkeypatch.setattr(
+        plugin_module, "Registration", lambda: SimpleNamespace(startup_messages=list)
+    )
+    plugin = Plugin(DifyPluginEnv())
+
+    async def failing_heartbeat(
+        _connection: plugin_module.Connection, _output: Output
+    ) -> None:
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            msg = "broken pipe"
+            raise ChannelClosedError(msg) from None
+
+    monkeypatch.setattr(plugin_module, "_stdio", fake_stdio)
+    monkeypatch.setattr(plugin_module.Connection, "_heartbeat", failing_heartbeat)
+    serving = asyncio.create_task(plugin.serve())
+    await started.wait()
+    serving.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await serving
+
+
+async def test_error_and_end_handles_surrogate_and_broken_str_over_stdio() -> None:
+    program = """
+from dify_plugin_async import DifyPluginEnv, Plugin, SessionClosedError
+
+class BrokenStrError(Exception):
+    def __str__(self):
+        raise RuntimeError("str failed")
+
+async def dispatch(session, data):
+    if session.session_id == "surrogate":
+        raise ValueError("bad \\udc80 surrogate")
+    if session.session_id == "broken-str":
+        raise BrokenStrError("raw")
+    if session.session_id == "oversize":
+        yield {"blob": "x" * 2048}
+        return
+    yield {"ok": True}
+
+plugin = Plugin(DifyPluginEnv(MAX_OUTPUT_FRAME_BYTES=1024, MAX_WORKER=4))
+plugin.registration.dispatch = dispatch
+plugin.run()
+"""
+    async with _run_plugin(program) as child:
+        assert child.stdin
+        await send(
+            child,
+            call("surrogate"),
+            call("broken-str"),
+            call("oversize"),
+            call("healthy"),
+        )
+        events = await results(child, "surrogate", "broken-str", "oversize", "healthy")
+        assert [f["type"] for f in events["surrogate"]] == ["error", "end"]
+        assert events["surrogate"][0]["data"]["error_type"] == "ValueError"
+        assert [f["type"] for f in events["broken-str"]] == ["error", "end"]
+        assert events["broken-str"][0]["data"]["error_type"] == "BrokenStrError"
+        assert events["broken-str"][0]["data"]["message"] == "BrokenStrError"
+        assert [f["type"] for f in events["oversize"]] == ["error", "end"]
+        assert (
+            "Output exceeds the configured frame limit"
+            in events["oversize"][0]["data"]["message"]
+        )
+        assert events["healthy"] == [
+            {"type": "stream", "data": {"ok": True}},
+            {"type": "end", "data": {}},
+        ]
+        child.stdin.close()
+
+
+async def test_reverse_timeout_on_real_output_lock_keeps_output_healthy() -> None:
+    async with _pipe() as (sink, writer, _):
+        async with asyncio.TaskGroup() as writes:
+            config = DifyPluginEnv(
+                MAX_INVOCATION_TIMEOUT=0.05,
+                MAX_OUTPUT_FRAME_BYTES=512,
+                MAX_SESSION_BUFFER_BYTES=512,
+            )
+            output = Output(writer, config, writes)
+            session = Session(
+                Frame(event="request", session_id="s", data={}),
+                output.send,
+                config,
+                BufferBudget(1024),
+            )
+            async with output._lock:
+                with pytest.raises(ValueError, match="frame limit"):
+                    await session.storage.set("k", bytes(257))
+                blocked = writes.create_task(session.storage.set("k", bytes(128)))
+                await asyncio.sleep(0)
+                with pytest.raises(BufferError, match="output queue"):
+                    await session.storage.set("k", bytes(128))
+                blocked.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await blocked
+                with pytest.raises(
+                    TimeoutError, match="Timed out sending a storage request"
+                ):
+                    await session.storage.set("k", bytes(128))
+                assert not output._queued
+            await output.send({"event": "heartbeat"})
+        writer.close()
+        await writer.wait_closed()
+        raw = await asyncio.to_thread(sink.read)
+    assert [json.loads(line) for line in raw.splitlines() if line] == [
+        {"event": "heartbeat"}
+    ]

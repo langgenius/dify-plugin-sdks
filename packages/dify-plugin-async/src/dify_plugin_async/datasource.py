@@ -1,21 +1,23 @@
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 from .invoke_message import InvokeMessage
+from .oauth import OAuthProvider
 from .session import Session
-from .tool import CredentialProvider, ToolLike
+from .tool import ToolLike
 
 
 class DatasourceMessage(InvokeMessage):
     """A datasource content or file message."""
 
 
-class DatasourceRuntime(BaseModel):
-    model_config = ConfigDict(hide_input_in_errors=True)
-    credentials: dict
+@dataclass(frozen=True, slots=True, repr=False)
+class DatasourceRuntime:
+    credentials: dict[str, Any]
     user_id: str | None
     session_id: str | None
 
@@ -24,13 +26,13 @@ class DatasourceCredentialValidationError(Exception):
     """Report a datasource credential failure to Dify."""
 
 
-class DatasourceProvider(CredentialProvider):
+class DatasourceProvider(OAuthProvider):
     _oauth_kind = "datasource"
 
-    async def validate_credentials(self, credentials: dict) -> None:
+    async def validate_credentials(self, credentials: dict[str, Any]) -> None:
         await self._validate_credentials(credentials)
 
-    async def _validate_credentials(self, credentials: dict) -> None:
+    async def _validate_credentials(self, credentials: dict[str, Any]) -> None:
         msg = "This method should be implemented by a subclass"
         raise NotImplementedError(msg)
 
@@ -56,7 +58,7 @@ class WebsiteCrawlMessage(BaseModel):
 class OnlineDocumentPage(BaseModel):
     page_id: str
     page_name: str
-    page_icon: dict | None = None
+    page_icon: dict[str, Any] | None = None
     type: str
     last_edited_time: str
     parent_id: str | None = None
@@ -80,39 +82,39 @@ class GetOnlineDocumentPageContentRequest(BaseModel):
     type: str
 
 
-@dataclass(eq=False, repr=False)
-class _Datasource:
+@dataclass(eq=False, repr=False, slots=True)
+class Datasource:
     runtime: DatasourceRuntime
     session: Session
 
 
-class WebsiteCrawlDatasource(_Datasource, ABC):
+class WebsiteCrawlDatasource(Datasource, ABC):
     @staticmethod
     def create_crawl_message(website_info: WebSiteInfo) -> WebsiteCrawlMessage:
         return WebsiteCrawlMessage(result=website_info)
 
     def website_crawl(
-        self, datasource_parameters: dict
+        self, datasource_parameters: dict[str, Any]
     ) -> AsyncGenerator[WebsiteCrawlMessage, None]:
         return self._get_website_crawl(datasource_parameters)
 
     @abstractmethod
     def _get_website_crawl(
-        self, datasource_parameters: dict
+        self, datasource_parameters: dict[str, Any]
     ) -> AsyncGenerator[WebsiteCrawlMessage, None]: ...
 
 
-class OnlineDocumentDatasource(_Datasource, ToolLike[DatasourceMessage], ABC):
+class OnlineDocumentDatasource(Datasource, ToolLike[DatasourceMessage], ABC):
     response_type = DatasourceMessage
 
     async def get_pages(
-        self, datasource_parameters: dict
+        self, datasource_parameters: dict[str, Any]
     ) -> DatasourceGetPagesResponse:
         return await self._get_pages(datasource_parameters)
 
     @abstractmethod
     async def _get_pages(
-        self, datasource_parameters: dict
+        self, datasource_parameters: dict[str, Any]
     ) -> DatasourceGetPagesResponse: ...
 
     def get_content(

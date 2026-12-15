@@ -4,15 +4,22 @@ import sys
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+import httpx2
 import pytest
+import tiktoken
 
+from dify_plugin_async import openai_compatible
+
+from .vendor import USAGE
 from .wire import startup
 
 PLUGIN = Path(__file__).parent / "plugin"
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)  # ruff: ignore[pytest-fixture-autouse]
 def _isolated_http_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in (
         "http_proxy",
@@ -27,11 +34,47 @@ def _isolated_http_env(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.upper(), raising=False)
+    # An unset NETRC falls back to the developer's home directory.
+    monkeypatch.setenv("NETRC", os.devnull)
 
 
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+@pytest.fixture
+def byte_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        tiktoken, "get_encoding", lambda _: SimpleNamespace(encode_ordinary=str.encode)
+    )
+
+
+@pytest.fixture
+def offline_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = "<|endoftext|>"
+    encoding = tiktoken.Encoding(
+        "test-bytes",
+        pat_str="(?s:.+)",
+        mergeable_ranks={bytes([n]): n for n in range(256)},
+        special_tokens={marker: 256},
+    )
+    monkeypatch.setattr(tiktoken, "get_encoding", lambda _: encoding)
+
+
+@pytest.fixture
+def model_endpoint(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    handler = Mock(
+        return_value=httpx2.Response(
+            200, json={"choices": [{"message": {"content": "ok"}}], "usage": USAGE}
+        )
+    )
+    monkeypatch.setattr(
+        openai_compatible,
+        "request_client",
+        lambda **_kwargs: httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    )
+    return handler
 
 
 @asynccontextmanager
@@ -53,6 +96,7 @@ async def _run_plugin(
         stderr=asyncio.subprocess.PIPE,
         limit=5 * 1024 * 1024,
     )
+    completed = False
     try:
         if logs is None:
             logs = {
@@ -63,6 +107,7 @@ async def _run_plugin(
         assert manifest["name"] == f"async_{category}"
         assert manifest["version"] == "0.3.7"
         yield child
+        completed = True
     finally:
         assert child.stdin
         child.stdin.close()
@@ -72,9 +117,11 @@ async def _run_plugin(
         except TimeoutError:
             child.kill()
             await child.wait()
-            raise
-        assert child.stderr
-        assert child.returncode == 0, (await child.stderr.read()).decode()
+            if completed:
+                raise
+        if completed:
+            assert child.stderr
+            assert child.returncode == 0, (await child.stderr.read()).decode()
 
 
 @pytest.fixture

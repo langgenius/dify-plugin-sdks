@@ -164,6 +164,9 @@ async def probe(
             process.kill()
             await process.wait()
             exit_mode = "observer_killed_after_2s"
+    if sdk == "async" and process.returncode != 0:
+        msg = f"Async plugin exited with {process.returncode} ({exit_mode})"
+        raise RuntimeError(msg)
     return {**report, "process_exit": exit_mode, "exit_code": process.returncode}
 
 

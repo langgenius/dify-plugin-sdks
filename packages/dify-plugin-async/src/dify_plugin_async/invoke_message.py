@@ -1,21 +1,49 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Iterator
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import aclosing
 from enum import Enum, StrEnum
-from typing import Annotated, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, Self
 from uuid import uuid4
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     PlainSerializer,
+    ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
 
-_CHUNK_SIZE = 8192
+if TYPE_CHECKING:
+    from .session import Session
+
+
+async def validated_replies[T: BaseModel](
+    session: Session, kind: str, payload: Mapping[str, object], model: type[T]
+) -> AsyncGenerator[T, None]:
+    """Start on first iteration and release each frame before waiting for the next."""
+    async with aclosing(session.invoke(kind, payload)) as replies:
+        del payload
+        async for reply in replies:
+            try:
+                message = model.model_validate(reply)
+            except ValidationError as exc:
+                msg = f"Failed to parse response: {exc}"
+                raise Exception(msg) from exc
+            del reply
+            yield message  # ruff: ignore[yield-in-context-manager-in-async-generator]
+            del message
+
+
+def _decode_blob(value: object) -> object:
+    if isinstance(value, str):
+        return base64.b64decode("".join(value.split()), validate=True)
+    return value
 
 
 def _encode_blob(value: bytes) -> str:
@@ -23,7 +51,9 @@ def _encode_blob(value: bytes) -> str:
 
 
 _BlobBytes = Annotated[
-    bytes, PlainSerializer(_encode_blob, return_type=str, when_used="json")
+    bytes,
+    BeforeValidator(_decode_blob),
+    PlainSerializer(_encode_blob, return_type=str, when_used="json"),
 ]
 
 
@@ -35,6 +65,9 @@ class LogMetadata(StrEnum):
     TOTAL_TOKENS = "total_tokens"
     PROVIDER = "provider"
     CURRENCY = "currency"
+
+
+type _LogKey = Annotated[LogMetadata | str, Field(union_mode="left_to_right")]
 
 
 class _Payload(BaseModel):
@@ -63,13 +96,18 @@ class InvokeMessage(_Payload):
             return {"text": self.text}
 
     class JsonMessage(_Payload):
-        json_object: dict | list
+        model_config = ConfigDict(extra="allow")
+        json_object: Mapping[str, object] | list[Any]
 
-        def to_dict(self) -> dict:
-            return {"json_object": self.json_object}
+        def to_dict(self) -> dict[str, object]:
+            return self.model_dump()
 
     class BlobMessage(_Payload):
         blob: _BlobBytes
+
+    class FileMessage(_Payload):
+        model_config = ConfigDict(extra="forbid")
+        file_marker: Literal["file_marker"]
 
     class BlobChunkMessage(_Payload):
         id: str
@@ -80,7 +118,7 @@ class InvokeMessage(_Payload):
 
     class VariableMessage(_Payload):
         variable_name: str
-        variable_value: Any
+        variable_value: object
         stream: bool = False
 
         @model_validator(mode="after")
@@ -91,6 +129,8 @@ class InvokeMessage(_Payload):
             return self
 
     class LogMessage(_Payload):
+        model_config = ConfigDict(extra="allow")
+
         class LogStatus(Enum):
             START = "start"
             ERROR = "error"
@@ -101,11 +141,12 @@ class InvokeMessage(_Payload):
         parent_id: str | None = None
         error: str | None = None
         status: LogStatus
-        data: dict[str, Any]
-        metadata: dict[LogMetadata, Any] | None = None
+        data: Mapping[str, object]
+        metadata: Mapping[_LogKey, object] | None = None
 
     class RetrieverResourceMessage(_Payload):
         class RetrieverResource(_Payload):
+            model_config = ConfigDict(extra="allow")
             position: int | None = None
             dataset_id: str | None = None
             dataset_name: str | None = None
@@ -121,24 +162,38 @@ class InvokeMessage(_Payload):
             index_node_hash: str | None = None
             content: str | None = None
             page: int | None = None
-            doc_metadata: dict | None = None
+            doc_metadata: dict[str, object] | None = None
 
         retriever_resources: list[RetrieverResource]
         context: str
+
+    _payloads: ClassVar[dict[MessageType, type[_Payload]]] = {
+        MessageType.TEXT: TextMessage,
+        MessageType.LINK: TextMessage,
+        MessageType.IMAGE: TextMessage,
+        MessageType.IMAGE_LINK: TextMessage,
+        MessageType.BINARY_LINK: TextMessage,
+        MessageType.JSON: JsonMessage,
+        MessageType.BLOB: BlobMessage,
+        MessageType.BLOB_CHUNK: BlobChunkMessage,
+        MessageType.VARIABLE: VariableMessage,
+        MessageType.LOG: LogMessage,
+        MessageType.RETRIEVER_RESOURCES: RetrieverResourceMessage,
+    }
 
     type: MessageType
     message: (
         TextMessage
         | JsonMessage
         | VariableMessage
-        | BlobMessage
         | BlobChunkMessage
+        | BlobMessage
+        | FileMessage
         | LogMessage
         | RetrieverResourceMessage
         | None
     )
-    meta: dict | None = None
-    _chunk_blobs: ClassVar[bool] = False
+    meta: dict[str, object] | None = None
 
     def __init__(self, *args: object, **fields: object) -> None:
         # Native plugins also construct messages positionally as (type, message, meta).
@@ -150,44 +205,37 @@ class InvokeMessage(_Payload):
 
     @field_validator("message", mode="before")
     @classmethod
-    def _read_payload(cls, value: object) -> object:
-        if isinstance(value, bytes):
+    def _read_payload(cls, value: object, info: ValidationInfo) -> _Payload | None:
+        kind = info.data.get("type")
+        if value is None or kind is None:
+            return None
+        if isinstance(value, Mapping) and "file_marker" in value:
+            return cls.FileMessage.model_validate(value)
+        if kind is cls.MessageType.FILE:
+            if isinstance(value, cls.FileMessage):
+                return value
+            # Legacy file references carry only text on the wire.
+            return cls.TextMessage.model_validate(value)
+        if kind is cls.MessageType.BLOB and isinstance(value, bytes):
             return cls.BlobMessage(blob=value)
-        if isinstance(value, dict) and isinstance(value.get("blob"), str | bytes):
-            try:
-                return {**value, "blob": base64.b64decode(value["blob"])}
-            except ValueError:
-                pass
-        return value
+        return cls._payloads[kind].model_validate(value)
 
-    def frames(self, *, chunked: bool | None = None) -> Iterator[dict]:
-        if chunked is None:
-            chunked = self._chunk_blobs
-        if not chunked or not isinstance(self.message, self.BlobMessage):
-            yield self.model_dump(mode="json")
-            return
-        blob = self.message.blob
-        file_id = uuid4().hex
-        chunk_count = (len(blob) + _CHUNK_SIZE - 1) // _CHUNK_SIZE
-        meta = self.model_dump(mode="json", include={"meta"})["meta"]
-        for sequence in range(chunk_count + 1):
-            offset = sequence * _CHUNK_SIZE
-            part = blob[offset : offset + _CHUNK_SIZE]
-            yield {
-                "type": "blob_chunk",
-                "message": {
-                    "id": file_id,
-                    "sequence": sequence,
-                    "total_length": len(blob),
-                    "blob": _encode_blob(part),
-                    "end": sequence == chunk_count,
-                },
-                "meta": meta,
-            }
+    @model_validator(mode="after")
+    def _check_file(self) -> Self:
+        if isinstance(self.message, self.FileMessage):
+            file = (self.meta or {}).get("file")
+            if (
+                self.type is not self.MessageType.FILE
+                or not isinstance(file, dict)
+                or not file
+            ):
+                msg = "A file marker requires type=file and a nonempty meta.file object"
+                raise ValueError(msg)
+        return self
 
 
 class ToolInvokeMessage(InvokeMessage):
-    _chunk_blobs = True
+    """Tool output whose BlobMessage payloads are chunked on the wire."""
 
 
 ToolMessage = ToolInvokeMessage

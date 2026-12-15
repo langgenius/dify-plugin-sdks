@@ -1,29 +1,26 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 from pydantic_core import to_jsonable_python
 
-from .http_message import decode_request
-from .tool import ToolRuntime
+from .declarations import ProviderCall, ProviderRequest
+from .http_message import pop_request
 from .tool_schema import CredentialType
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
+    from .datasource_actions import Datasources
     from .oauth import OAuthProvider
-    from .registration import Registration
     from .session import Session
+    from .tool_actions import Tools
+    from .trigger import Triggers
 
 
-class _ProviderRequest(BaseModel):
-    model_config = ConfigDict(hide_input_in_errors=True)
-    user_id: str
-    provider: str
-
-
-class OAuthGetAuthorizationUrlRequest(_ProviderRequest):
+class OAuthGetAuthorizationUrlRequest(ProviderRequest):
     redirect_uri: str
     system_credentials: dict[str, Any]
 
@@ -36,13 +33,11 @@ class OAuthRefreshCredentialsRequest(OAuthGetAuthorizationUrlRequest):
     credentials: dict[str, Any]
 
 
-class OAuthRevokeCredentialsRequest(_ProviderRequest):
+class OAuthRevokeCredentialsRequest(ProviderCall):
     system_credentials: dict[str, Any] = Field(default_factory=dict)
-    credentials: dict[str, Any]
 
 
-class DynamicParameterFetchParameterOptionsRequest(_ProviderRequest):
-    credentials: dict[str, Any]
+class ParameterOptionsRequest(ProviderCall):
     credential_type: CredentialType = CredentialType.UNAUTHORIZED
     provider_action: str
     parameter: str
@@ -56,108 +51,82 @@ _OAUTH_REQUESTS = {
 }
 
 
-def _oauth_provider(
-    registration: Registration, session: Session, name: str
-) -> OAuthProvider:
-    constructor = registration.triggers.oauth_provider(name, session)
-    if constructor is not None:
-        return constructor
-    if name in registration.oauth_tools:
-        return registration.providers[name]()
-    datasource = registration.datasources.oauth_provider(name)
-    if datasource is None:
-        msg = f"Provider `{name}` does not support OAuth"
-        raise ValueError(msg)
-    return datasource
+@dataclass(slots=True)
+class ProviderActions:
+    triggers: Triggers
+    tools: Tools
+    datasources: Datasources
 
+    def _oauth_provider(self, session: Session, name: str) -> OAuthProvider:
+        provider = self.triggers.oauth_provider(name, session)
+        if provider is None:
+            provider = self.tools.oauth_provider(name)
+        if provider is None:
+            provider = self.datasources.oauth_provider(name)
+        if provider is None:
+            msg = f"Provider `{name}` does not support OAuth"
+            raise ValueError(msg)
+        return provider
 
-async def _oauth(
-    registration: Registration,
-    session: Session,
-    request: OAuthGetAuthorizationUrlRequest | OAuthRevokeCredentialsRequest,
-) -> dict:
-    provider = _oauth_provider(registration, session, request.provider)
-    if isinstance(request, OAuthRevokeCredentialsRequest):
-        result = await provider.oauth_revoke_credentials(
-            system_credentials=request.system_credentials,
-            credentials=request.credentials,
-        )
-        return result.model_dump(mode="json")
-    if isinstance(request, OAuthGetCredentialsRequest):
-        with decode_request(request.raw_http_request) as callback:
-            credentials = await provider.oauth_get_credentials(
-                redirect_uri=request.redirect_uri,
+    async def oauth(
+        self, session: Session, data: dict[str, Any]
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        action = data.get("action")
+        if (
+            not isinstance(action, str)
+            or (schema := _OAUTH_REQUESTS.get(action)) is None
+        ):
+            return
+        request = schema.model_validate(data)
+        del data
+        provider = self._oauth_provider(session, request.provider)
+        if isinstance(request, OAuthRevokeCredentialsRequest):
+            result = await provider.oauth_revoke_credentials(
                 system_credentials=request.system_credentials,
-                request=callback,
+                credentials=request.credentials,
             )
-        return to_jsonable_python(
-            {
+            yield result.model_dump(mode="json")
+        elif isinstance(request, OAuthGetCredentialsRequest):
+            with pop_request(request) as callback:
+                credentials = await provider.oauth_get_credentials(
+                    redirect_uri=request.redirect_uri,
+                    system_credentials=request.system_credentials,
+                    request=callback,
+                )
+            # Keep the daemon's keys even when the provider uses serialization aliases.
+            yield {
                 "metadata": credentials.metadata or {},
                 "credentials": credentials.credentials,
                 "expires_at": credentials.expires_at,
-            },
-            by_alias=True,
-        )
-    if isinstance(request, OAuthRefreshCredentialsRequest):
-        credentials = await provider.oauth_refresh_credentials(
-            redirect_uri=request.redirect_uri,
-            system_credentials=request.system_credentials,
-            credentials=request.credentials,
-        )
-        return to_jsonable_python(
-            {
+            }
+        elif isinstance(request, OAuthRefreshCredentialsRequest):
+            credentials = await provider.oauth_refresh_credentials(
+                redirect_uri=request.redirect_uri,
+                system_credentials=request.system_credentials,
+                credentials=request.credentials,
+            )
+            yield {
                 "credentials": credentials.credentials,
                 "expires_at": credentials.expires_at,
-            },
-            by_alias=True,
-        )
-    url = await provider.oauth_get_authorization_url(
-        redirect_uri=request.redirect_uri, system_credentials=request.system_credentials
-    )
-    return {"authorization_url": url}
+            }
+        else:
+            url = await provider.oauth_get_authorization_url(
+                redirect_uri=request.redirect_uri,
+                system_credentials=request.system_credentials,
+            )
+            yield {"authorization_url": url}
 
-
-async def _parameter_options(
-    registration: Registration,
-    session: Session,
-    request: DynamicParameterFetchParameterOptionsRequest,
-) -> dict:
-    target = registration.triggers.option_target(
-        request.provider,
-        request.provider_action,
-        session,
-        request.credentials,
-        request.credential_type,
-    )
-    if target is None:
-        tool = registration.tools.get(request.provider, {}).get(request.provider_action)
-        if tool is None:
+    async def dynamic_parameter(
+        self, session: Session, data: dict[str, Any]
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        if data.get("action") != "fetch_parameter_options":
+            return
+        request = ParameterOptionsRequest.model_validate(data)
+        target = self.triggers.option_target(session, request)
+        if target is None:
+            target = self.tools.option_target(session, request)
+        if target is None:
             msg = "Cannot find the target to fetch parameter options"
             raise ValueError(msg)
-        runtime = ToolRuntime(
-            request.credentials,
-            CredentialType.API_KEY,
-            request.user_id,
-            session.session_id,
-        )
-        target = tool(runtime, session)
-    options = await target.fetch_parameter_options(parameter=request.parameter)
-    return {"options": to_jsonable_python(options, by_alias=True)}
-
-
-async def dispatch(
-    registration: Registration, session: Session, data: dict[str, Any]
-) -> AsyncGenerator[dict, None]:
-    kind, action = data.get("type"), data.get("action")
-    if kind == "dynamic_parameter" and action == "fetch_parameter_options":
-        yield await _parameter_options(
-            registration,
-            session,
-            DynamicParameterFetchParameterOptionsRequest.model_validate(data),
-        )
-    elif (
-        kind == "oauth"
-        and isinstance(action, str)
-        and (schema := _OAUTH_REQUESTS.get(action))
-    ):
-        yield await _oauth(registration, session, schema.model_validate(data))
+        options = await target.fetch_parameter_options(parameter=request.parameter)
+        yield {"options": to_jsonable_python(options, by_alias=True)}

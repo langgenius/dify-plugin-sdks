@@ -1,8 +1,10 @@
 import json
+import operator
+from collections.abc import Mapping
 from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum, StrEnum
 from importlib.resources import files
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -30,7 +32,7 @@ class LLMModelConfig(BaseModel):
     model: str
     model_type: ModelType = ModelType.LLM
     mode: str
-    completion_params: dict = Field(default_factory=dict)
+    completion_params: dict[str, Any] = Field(default_factory=dict)
 
 
 class LLMMode(Enum):
@@ -88,9 +90,9 @@ class PriceType(Enum):
 
 
 class ModelPricing(BaseModel):
-    input: Decimal
-    output: Decimal | None = None
-    unit: Decimal
+    input: Decimal = Field(allow_inf_nan=False)
+    output: Decimal | None = Field(None, allow_inf_nan=False)
+    unit: Decimal = Field(allow_inf_nan=False)
     currency: str
 
 
@@ -102,7 +104,10 @@ class PriceInfo(BaseModel):
 
     @classmethod
     def from_pricing(
-        cls, pricing: ModelPricing | dict | None, price_type: PriceType, tokens: int
+        cls,
+        pricing: ModelPricing | Mapping[str, object] | None,
+        price_type: PriceType,
+        tokens: int,
     ) -> Self:
         if pricing is not None:
             rates = ModelPricing.model_validate(pricing)
@@ -124,6 +129,22 @@ class PriceInfo(BaseModel):
         return cls(unit_price=zero, unit=zero, total_amount=zero, currency="USD")
 
 
+def numeric_parameter(
+    name: str, en: str, zh: str, **overrides: float
+) -> dict[str, object]:
+    # Setting use_template would replace explicit zeroes in customizable schemas.
+    template = _TEMPLATES[name]
+    return {
+        "name": name,
+        "type": template["type"],
+        "label": template["label"].copy(),
+        "help": {"en_US": en, "zh_Hans": zh},
+        "min": template["min"],
+        "max": template["max"],
+        **overrides,
+    }
+
+
 class ParameterRule(BaseModel):
     name: str
     use_template: str | None = None
@@ -139,10 +160,16 @@ class ParameterRule(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def apply_template(cls, value: dict) -> dict:
-        rule = {**_TEMPLATES.get(value.get("use_template"), {}), **value}
-        if not rule.get("label"):
-            rule["label"] = {"en_US": rule["name"]}
+    def apply_template(cls, value: object) -> object:
+        if not isinstance(value, Mapping):
+            return value
+        template_name = value.get("use_template")
+        template = (
+            _TEMPLATES.get(template_name, {}) if isinstance(template_name, str) else {}
+        )
+        rule = {**template, **value}
+        if not rule.get("label") and isinstance(name := rule.get("name"), str):
+            rule["label"] = {"en_US": name}
         return rule
 
 
@@ -159,9 +186,11 @@ class ModelSchema(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def default_label(cls, value: dict) -> dict:
-        if not value.get("label"):
-            return {**value, "label": {"en_US": value["model"]}}
+    def default_label(cls, value: object) -> object:
+        if not isinstance(value, Mapping):
+            return value
+        if not value.get("label") and isinstance(model := value.get("model"), str):
+            return {**value, "label": {"en_US": model}}
         return value
 
     def customizable_schema(self) -> Self:
@@ -173,11 +202,12 @@ class ModelSchema(BaseModel):
                     setattr(rule, field, template[field])
             if help_text := template.get("help"):
                 if rule.help is None:
-                    rule.help = I18nObject(en_us=help_text["en_US"])
-                if not rule.help.en_us:
-                    rule.help.en_us = help_text["en_US"]
-                if not rule.help.zh_hans and "zh_Hans" in help_text:
-                    rule.help.zh_hans = help_text["zh_Hans"]
+                    rule.help = I18nObject.model_validate(help_text)
+                else:
+                    if not rule.help.en_us:
+                        rule.help.en_us = help_text["en_US"]
+                    if not rule.help.zh_hans and "zh_Hans" in help_text:
+                        rule.help.zh_hans = help_text["zh_Hans"]
         return result
 
 
@@ -197,14 +227,25 @@ class _FormOption(BaseModel):
     show_on: list[_FormCondition] = Field(default_factory=list)
 
 
+_ResetOnChange = Annotated[
+    list[Annotated[str, Field(min_length=1, max_length=1023)]] | None,
+    Field(max_length=16, exclude_if=operator.not_),
+]
+
+
 class _CredentialField(_ModelField):
     variable: str
     type: Literal["text-input", "secret-input", "select", "radio", "switch"]
     required: bool = True
     default: str | None = None
     options: list[_FormOption] | None = None
+    help: I18nObject | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    url: str | None = Field(default=None, exclude_if=lambda value: value is None)
     max_length: int = 0
     show_on: list[_FormCondition] = Field(default_factory=list)
+    reset_on_change: _ResetOnChange = None
 
 
 class _ProviderCredentials(BaseModel):

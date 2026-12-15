@@ -5,6 +5,7 @@ import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from functools import wraps
 
+from pydantic import BaseModel, Field
 from werkzeug import Request
 
 RELEASE = os.environ["DIFY_TEST_PROVIDER_SDK"] == "0.11.1"
@@ -43,7 +44,13 @@ def _hook[**P, T](function: Callable[P, T]) -> Callable[P, T | Awaitable[T]]:
     return execute
 
 
+class Contact(BaseModel):
+    email: str = Field(serialization_alias="emailAddress")
+
+
 class IssuedCredentials(OAuthCredentials):
+    credentials: dict = Field(serialization_alias="tokenSet")
+    expires_at: int = Field(serialization_alias="expiresAt")
     local_cache_key: str = "local"
 
 
@@ -54,7 +61,11 @@ class Account(ToolProvider):
             self, *args: object, **kwargs: object
         ) -> IssuedCredentials:
             issued = super().oauth_get_credentials(*args, **kwargs)
-            return IssuedCredentials(**issued.model_dump())
+            return IssuedCredentials(
+                credentials=issued.credentials,
+                metadata=issued.metadata,
+                expires_at=issued.expires_at,
+            )
 
     else:
 
@@ -62,7 +73,11 @@ class Account(ToolProvider):
             self, *args: object, **kwargs: object
         ) -> IssuedCredentials:
             issued = await super().oauth_get_credentials(*args, **kwargs)
-            return IssuedCredentials(**issued.model_dump())
+            return IssuedCredentials(
+                credentials=issued.credentials,
+                metadata=issued.metadata,
+                expires_at=issued.expires_at,
+            )
 
     @_hook
     def _oauth_get_authorization_url(self, uri: str, system: dict, /) -> str:
@@ -77,6 +92,8 @@ class Account(ToolProvider):
                 "redirect": uri,
                 "client": system["client_id"],
                 "codes": callback.args.getlist("code"),
+                "title": callback.headers["X-Title"],
+                "contact": Contact(email="user@example.org"),
             },
             expires_at=0,
         )
@@ -84,9 +101,10 @@ class Account(ToolProvider):
     @_hook
     def _oauth_refresh_credentials(
         self, uri: str, system: dict, previous: dict, /
-    ) -> ToolOAuthCredentials:
-        return ToolOAuthCredentials(
-            credentials={**previous, "client": system["client_id"], "redirect": uri}
+    ) -> IssuedCredentials:
+        return IssuedCredentials(
+            credentials={**previous, "client": system["client_id"], "redirect": uri},
+            expires_at=-1,
         )
 
     @_hook
@@ -101,6 +119,12 @@ class Account(ToolProvider):
 
 
 class TriggerProbe:
+    @_hook
+    def _oauth_get_authorization_url(
+        self, *, redirect_uri: str, system_credentials: dict
+    ) -> str:
+        return f"{redirect_uri}?trigger={system_credentials['client_id']}"
+
     @_hook
     def _oauth_get_credentials(
         self, *, redirect_uri: str, system_credentials: dict, request: Request

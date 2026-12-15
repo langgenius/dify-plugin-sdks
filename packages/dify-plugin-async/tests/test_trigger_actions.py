@@ -2,15 +2,18 @@ import asyncio
 import os
 import shutil
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
 import yaml
+from werkzeug import Request, Response
 
-from dify_plugin_async.trigger import Triggers
+from dify_plugin_async import trigger as trigger_module
+from dify_plugin_async.trigger import EventDispatch, Subscription, Trigger, Triggers
 
 from .acceptance.forward_stdio import invoke, plugin_process
+from .sessions import action_session
 
 CONTRACT = (
     Path(__file__).resolve().parents[3] / "tests/fixtures/plugins/contract_plugin"
@@ -24,7 +27,7 @@ BODY = b"ping\x00\xfe"
 REQUEST = (
     b"POST /%E4%BD%A0%E5%A5%BD?state=a%2Bb&tag=one&tag=two HTTP/1.1\r\n"
     b"Host: localhost\r\nContent-Type: application/octet-stream\r\n"
-    b"Content-Length: 6\r\n\r\n" + BODY
+    b"Content-Length: 6\r\n" + "X-Title: café中文\r\n\r\n".encode() + BODY
 ).hex()
 
 RELEASE_IMPORTS = """from __future__ import annotations
@@ -34,7 +37,8 @@ from dify_plugin.entities.trigger import (
     EventDispatch, Subscription, UnsubscribeResult, Variables,
 )
 from dify_plugin.errors.trigger import (
-    EventIgnoreError, TriggerProviderCredentialValidationError, TriggerValidationError,
+    EventIgnoreError, SubscriptionError, TriggerProviderCredentialValidationError,
+    TriggerValidationError,
 )
 from dify_plugin.interfaces.trigger import (
     Event, Trigger, TriggerSubscriptionConstructor,
@@ -142,6 +146,7 @@ async def test_webhook_http_bytes_and_event_cancellation(
             },
             "path": "/你好",
             "tag": ["one", "two"],
+            "title": "café中文",
             "properties": {"ticket": 7},
         },
         "response": (
@@ -196,6 +201,7 @@ async def test_webhook_http_bytes_and_event_cancellation(
             "parameters": {"filter": 1},
             "payload": {},
             "body": BODY.hex(),
+            "title": "café中文",
         },
     }
 
@@ -217,6 +223,15 @@ async def test_subscription_lifecycle_uses_each_requests_credentials(
         credentials={"valid": True},
         credential_type="oauth2",
     ) == {"result": True}
+    await _call(
+        webhook,
+        "subscribe_trigger",
+        "busy",
+        credential_type="oauth2",
+        endpoint=SUBSCRIPTION["endpoint"],
+        parameters={"busy": True},
+        error=("SubscriptionError", "retry later"),
+    )
     created = await _call(
         webhook,
         "subscribe_trigger",
@@ -224,6 +239,7 @@ async def test_subscription_lifecycle_uses_each_requests_credentials(
         credential_type="oauth2",
         endpoint=SUBSCRIPTION["endpoint"],
         parameters={"filter": "中文"},
+        subscription={"unexpected": "ignored"},
     )
     subscription = {
         "expires_at": -1,
@@ -242,6 +258,7 @@ async def test_subscription_lifecycle_uses_each_requests_credentials(
         "refresh",
         credential_type="api-key",
         subscription=created["subscription"],
+        endpoint="https://ignored.invalid",
     )
     assert refreshed == {
         "subscription": {
@@ -267,7 +284,8 @@ async def test_subscription_lifecycle_uses_each_requests_credentials(
     ) == {"subscription": {"success": False, "message": None}}
 
 
-def test_constructor_discovery_and_ambiguous_reexport(
+@pytest.mark.anyio
+async def test_constructor_discovery_and_ambiguous_reexport(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -283,6 +301,16 @@ def test_constructor_discovery_and_ambiguous_reexport(
     triggers = Triggers()
     triggers.load(entry)
     assert triggers.providers["manual"].constructor is None
+    with pytest.raises(ValueError, match="already registered"):
+        triggers.load(entry)
+    request = {
+        "action": "validate_trigger_credentials",
+        "provider": "manual",
+        "user_id": "u",
+        "credentials": {},
+    }
+    with pytest.raises(ValueError, match="does not define a subscription constructor"):
+        await anext(triggers.dispatch(action_session("manual"), request))
 
     declared = {"extra": {"python": {"source": "webhook_implementations.py"}}}
     triggers.load({
@@ -305,12 +333,13 @@ def test_constructor_discovery_and_ambiguous_reexport(
         is triggers.providers["external"].constructor
     )
 
-    with pytest.raises(ValueError, match="declared but no implementation"):
-        triggers.load({
-            **entry,
-            "identity": {"name": "empty"},
-            "subscription_constructor": {},
-        })
+    for constructor_config in ({}, {"extra": entry["extra"]}):
+        with pytest.raises(ValueError, match="declared but no implementation"):
+            triggers.load({
+                **entry,
+                "identity": {"name": "empty"},
+                "subscription_constructor": constructor_config,
+            })
     (tmp_path / "ambiguous.py").write_text(
         "from webhook_implementations import Webhook, WebhookSubscriptions\n"
         "class Another(WebhookSubscriptions): pass\n"
@@ -321,4 +350,100 @@ def test_constructor_discovery_and_ambiguous_reexport(
             "identity": {"name": "ambiguous"},
             "extra": {"python": {"source": "ambiguous.py"}},
         })
+    (tmp_path / "event.yaml").write_text(
+        yaml.safe_dump({"identity": {"name": "ping"}, **declared})
+    )
+    with pytest.raises(ValueError, match="Event `ping` is already registered"):
+        triggers.load({
+            **entry,
+            "identity": {"name": "duplicate"},
+            "events": ["event.yaml", "event.yaml"],
+        })
     assert set(triggers.providers) == {"manual", "external", "embedded"}
+
+
+@pytest.mark.anyio
+async def test_dispatch_trigger_event_closes_response_on_errors() -> None:
+    raw = b"POST /hook HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\n\r\n".hex()
+    base_data = {
+        "action": "dispatch_trigger_event",
+        "provider": "p",
+        "user_id": "u",
+        "subscription": SUBSCRIPTION,
+        "credentials": None,
+        "credential_type": None,
+        "raw_http_request": raw,
+    }
+
+    closed_unserializable: list[str] = []
+
+    class UnserializableTrigger(Trigger):
+        async def _dispatch_event(
+            self, subscription: Subscription, request: Request
+        ) -> EventDispatch:
+            del subscription, request
+            response = Response(b"ok")
+            response.call_on_close(lambda: closed_unserializable.append("closed"))
+            return EventDispatch(
+                events=["e"], response=response, payload={"bad": object()}
+            )
+
+    triggers = Triggers()
+    triggers.providers["p"] = trigger_module._Provider(
+        UnserializableTrigger, None, {}, False
+    )
+    session = action_session("trig", 4096)
+    with pytest.raises(ValueError, match="Unable to serialize"):
+        async for _ in triggers.dispatch(session, base_data):
+            pass
+    assert closed_unserializable == ["closed"]
+
+    # Oversize payload fails without iterating body and still closes response.
+    body_events: list[str] = []
+
+    class GuardedBody:
+        def __iter__(self) -> Iterator[bytes]:
+            body_events.append("iterated")
+            yield b"ok"
+
+    class OversizePayloadTrigger(Trigger):
+        async def _dispatch_event(
+            self, subscription: Subscription, request: Request
+        ) -> EventDispatch:
+            del subscription, request
+            response = Response(GuardedBody())
+            response.call_on_close(lambda: body_events.append("closed"))
+            return EventDispatch(
+                events=["e"], response=response, payload={"big": "x" * 1000}
+            )
+
+    triggers.providers["p"] = trigger_module._Provider(
+        OversizePayloadTrigger, None, {}, False
+    )
+    session = action_session("trig", 512)
+    with pytest.raises(ValueError, match="Output exceeds the configured frame limit"):
+        async for _ in triggers.dispatch(session, base_data):
+            pass
+    assert body_events == ["closed"]
+
+    # Payload + response combined exceeding limit fails cleanly and closes response.
+    combined_closed: list[str] = []
+
+    class CombinedOversizeTrigger(Trigger):
+        async def _dispatch_event(
+            self, subscription: Subscription, request: Request
+        ) -> EventDispatch:
+            del subscription, request
+            response = Response(b"x" * 200)
+            response.call_on_close(lambda: combined_closed.append("closed"))
+            return EventDispatch(
+                events=["e"], response=response, payload={"note": "a" * 150}
+            )
+
+    triggers.providers["p"] = trigger_module._Provider(
+        CombinedOversizeTrigger, None, {}, False
+    )
+    with pytest.raises(ValueError, match="Output exceeds the configured frame limit"):
+        async for _ in triggers.dispatch(session, base_data):
+            pass
+    assert combined_closed == ["closed"]
