@@ -14,7 +14,8 @@ python -m pip install dify-plugin
 ```
 
 The package name is `dify-plugin`; Python imports use `dify_plugin`.
-The [native asyncio SDK](packages/dify-plugin-async/) is being developed as a separate distribution.
+The [native asyncio SDK](packages/dify-plugin-async/) is a separate alpha package, `dify-plugin-async` 0.12.0a1.
+Plugins that opt in use `dify_plugin_async` imports and asynchronous hooks.
 For a new plugin, use the [Dify Plugin CLI](https://docs.dify.ai/en/develop-plugin/getting-started/cli) to generate the project, then follow the guide to configure, run, and package it.
 
 ## Development
