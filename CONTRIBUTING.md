@@ -78,7 +78,10 @@ Use these commands for normal development:
 - `just lint`: run `just fmt`, then `uv run ruff check --fix`
 - `just check`: run `uv lock --check`, `ruff format --check --diff`, and `ruff check`
 - `just test`: run the SDK tests
-- `just coverage`: run tests with subprocess and branch coverage, then enforce the coverage gates
+- Run `just coverage` to check the synchronous SDK and its runtime and HTTP coverage gates.
+- Run `just coverage-async` to check the async SDK.
+  Line coverage and branch coverage must each reach 95%.
+  CI sets `DIFY_TEST_RELEASE_PYTHON` to an interpreter with `dify-plugin==0.11.1` installed for comparison tests.
 - `just build`: build source and wheel distributions
 - `just docs`: generate schema documentation into `.mkdocs/docs/schema.md`
 - `just clean`: remove local build, test, and lint artifacts
@@ -96,7 +99,7 @@ Pull requests targeting `main` currently run these checks:
 
 1. PR title validation with `amannn/action-semantic-pull-request`
 2. `just check` on Python 3.12, including `uv.lock` freshness validation
-3. `just coverage` on Python 3.12 and 3.13 through the reusable test workflow
+3. `just coverage` and `just coverage-async` on Python 3.12 and 3.13 through the reusable test workflow
 
 Pushes to `main` also run the MkDocs workflow.
 It runs `just docs` on Python 3.12 and deploys `.mkdocs` to GitHub Pages.

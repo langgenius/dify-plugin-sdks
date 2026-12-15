@@ -50,11 +50,18 @@ build-async:
     uv build --no-create-gitignore --no-sources
 
 coverage:
-    uv run python -m tests --cov \
+    uv run --locked python -m tests --cov \
         --cov-report=json:reports/coverage.json \
         --cov-report=xml:reports/coverage.xml \
         --junitxml=reports/junit.xml
-    uv run python scripts/check_coverage.py reports/coverage.json
+    uv run --locked python scripts/check_coverage.py reports/coverage.json
+
+coverage-async:
+    COVERAGE_FILE="{{justfile_directory()}}/.coverage.async" just test-async --cov \
+        --cov-report=json:"{{justfile_directory()}}/reports/async-coverage.json" \
+        --cov-report=xml:"{{justfile_directory()}}/reports/async-coverage.xml" \
+        --junitxml="{{justfile_directory()}}/reports/async-junit.xml"
+    uv run --locked python scripts/check_coverage.py --async-sdk reports/async-coverage.json
 
 build:
     uv build --no-create-gitignore --no-sources
@@ -66,6 +73,6 @@ docs:
 
 clean:
     find . -type d -name '__pycache__' -prune -exec rm -rf {} +
-    rm -rf dist/ .pytest_cache/ .ruff_cache/
+    rm -rf dist/ packages/dify-plugin-async/dist/ .pytest_cache/ packages/dify-plugin-async/.pytest_cache/ .ruff_cache/ packages/dify-plugin-async/.ruff_cache/ .coverage .coverage.* reports/
     rm -f docs.md langgenius-openai.difypkg
     uv run ruff clean
