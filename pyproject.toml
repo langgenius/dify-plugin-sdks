@@ -1,28 +1,26 @@
 [project]
-name = 'dify-plugin'
-version = "0.11.1"
-description = 'Dify Plugin SDK'
-authors = [{ name = 'langgenius', email = 'hello@dify.ai' }]
+name = "dify-plugin-sdk"
+version = "0.12.0a1"
+description = "Dify Plugin SDK"
+authors = [{ name = "langgenius", email = "hello@dify.ai" }]
+keywords = ["dify", "plugin", "sdk"]
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = [
-    'Flask>=3.1.3',
-    'Werkzeug>=3.1.9',
-    'gevent>=26.9.0',
-    'h11>=0.16.0',
-    'httpx>=0.28.1',
-    'pydantic_settings>=2.16.3',
-    'pydantic>=2.14.3',
-    'pyyaml>=6.0.3',
-    'requests>=2.34.2',
-    'socksio>=1.0.0',
-    'tiktoken>=0.14.0',
-    'yarl>=1.25.1',
-    'packaging>=26.3',
+    "anyio>=4.16.0,<5",
+    "certifi>=2026.11.20",
+    "h11>=0.16.0,<1",
+    "httpx2[socks]>=2.18.0,<3",
+    "packaging>=26.4",
+    "pydantic>=2.14.4,<3",
+    "pydantic-settings>=2.16.4,<3",
+    "pyyaml>=6.0.4",
+    "tiktoken>=0.14.0,<1",
+    "uvicorn>=0.35,<1",
+    "werkzeug>=3.1.9,<4",
 ]
-requires-python = '>=3.12'
-readme = 'README.md'
-license = 'Apache-2.0'
-license-files = ['LICENSE']
-keywords = ['dify', 'plugin', 'sdk']
 
 [project.urls]
 source = 'https://github.com/langgenius/dify-plugin-sdks'
@@ -30,50 +28,31 @@ homepage = 'https://github.com/langgenius/dify-plugin-sdks'
 issues = 'https://github.com/langgenius/dify-plugin-sdks/issues'
 
 [build-system]
-requires = ['uv_build~=0.13.8']
-build-backend = 'uv_build'
+requires = ["uv_build~=0.13.13"]
+build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "hypothesis>=6.170.15",
-    'prek',
-    'pytest',
-    'pytest-cov',
-    "pytest-httpserver>=1.2.1",
-    'pytest-mock',
+    "prek",
+    "ruff",
+    "ty",
+    "hypothesis>=6.130,<7",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
     "pytest-timeout>=2.4.0",
-    'ruff',
     "trustme>=1.2.1",
-    'ty',
 ]
-
-[tool.uv]
-default-groups = ['dev']
 
 [tool.pytest]
-minversion = '9.0'
-testpaths = ['tests']
-addopts = ['--strict-config', '--strict-markers']
-# pytest-timeout registers a string ini value, even with pytest's native TOML config.
-timeout = '60'
-xfail_strict = true
-markers = ['integration: runs a real plugin process or local protocol service']
-filterwarnings = [
-    'error::ResourceWarning',
-    'error::pytest.PytestUnhandledThreadExceptionWarning',
-    'error::pytest.PytestUnraisableExceptionWarning',
-]
+testpaths = ["tests"]
+addopts = ["--strict-config", "--strict-markers"]
+timeout = "30"
+filterwarnings = ["error::ResourceWarning", "error::pytest.PytestUnraisableExceptionWarning", "error::pytest.PytestUnhandledThreadExceptionWarning"]
 
 [tool.coverage.run]
 branch = true
-source_pkgs = ['dify_plugin']
-# SDK threads are monkey-patched greenlets; a second thread tracer drops events.
-concurrency = ['gevent']
-patch = ['subprocess']
-sigterm = true
-
-[tool.coverage.paths]
-source = ['src/dify_plugin', '*/site-packages/dify_plugin']
+source_pkgs = ["dify_plugin_sdk"]
+patch = ["subprocess"]
 
 [tool.ruff]
 preview = true
@@ -86,16 +65,16 @@ ignore = [
     'commented-out-code',  # False positives are common.
     'too-many-branches',
     'too-many-locals',
-    'raise-vanilla-class',
-    'blind-except',
+    'raise-exception-or-base-exception',
+    'catch-exception-or-base-exception',
     'raise-within-try',
-    'too-many-arguments', # Explicit is better than implicit.
-    'too-many-positional-arguments', # Complex is better than complicated.
+    'too-many-parameters', # Explicit is better than implicit.
+    'too-many-positional-parameters', # Complex is better than complicated.
     'complex-structure',
     'FBT',     # Too strict.
     'TC',      # Runtime use of typing constructs is common now.
     'relative-imports',  # Too absolute.
-    'no-self-use', # Violates the usual practice.
+    'unused-self', # Violates the usual practice.
     'missing-trailing-comma',  # Conflicts with `ruff format`.
     'CPY',     # Covered by the standalone LICENSE file.
     'D',       # Too verbose.
@@ -105,8 +84,8 @@ ignore = [
 ignore-one-line-docstrings = true
 
 [tool.ruff.lint.per-file-ignores]
-'tests/**/*.py' = [
-    'assert',    # Assert statements used for pytest.
-    'private-member-access',  # Tests may inspect private implementation details.
-    'magic-value-comparison', # Magic value used in test cases.
-]
+"tests/**/*.py" = ["assert", "magic-value-comparison", "private-member-access"]
+# The package builders run git, uv and Go from PATH in a temporary directory.
+"tests/{daemon/check,dify/longcat_packages}.py" = ["suspicious-subprocess-import", "subprocess-without-shell-equals-true", "start-process-with-partial-path"]
+# Callers own and close these async generators in the same request task.
+"{src/dify_plugin_sdk/{agent,datasource_actions,endpoint,openai_compatible,openai_model_types,session,tool_actions},tests/plugin/{tool/actions,agent/agents/echo}}.py" = ["yield-in-context-manager-in-async-generator"]

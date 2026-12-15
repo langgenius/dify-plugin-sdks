@@ -1,0 +1,7 @@
+identity:
+  author: sdk_tests
+  name: files
+  label: {en_US: Files}
+description: {en_US: Download test files}
+extra:
+  python: {source: drive.py}

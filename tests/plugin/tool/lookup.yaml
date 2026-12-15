@@ -1,0 +1,64 @@
+identity:
+  author: sdk_tests
+  name: lookup
+  label: {en_US: Lookup}
+description:
+  human: {en_US: "Read a storage key or exercise a model, file, or tool response."}
+  llm: Provide one operation per call.
+parameters:
+  - name: key
+    type: string
+    label: {en_US: Key}
+    human_description: {en_US: Storage key}
+    llm_description: Storage key
+    form: llm
+  - name: value
+    type: string
+    label: {en_US: Value}
+    human_description: {en_US: Write this value to the storage key}
+    form: llm
+  - name: cancel
+    type: string
+    label: {en_US: Session}
+    human_description: {en_US: Cancel a running session by ID}
+    form: llm
+  - name: model
+    type: boolean
+    label: {en_US: Invoke model}
+    human_description: {en_US: Send a prompt to the model}
+    form: llm
+  - name: model_provider
+    type: string
+    label: {en_US: Model provider}
+    human_description: {en_US: Installed provider to call}
+    form: llm
+  - name: model_name
+    type: string
+    label: {en_US: Model name}
+    human_description: {en_US: Model available from the selected provider}
+    form: llm
+  - name: stream
+    type: boolean
+    label: {en_US: Stream}
+    human_description: {en_US: Stream the model reply}
+    form: llm
+  - name: file
+    type: file
+    label: {en_US: File}
+    human_description: {en_US: Upload a copy of the file}
+    form: llm
+  - name: echo
+    type: string
+    label: {en_US: Text}
+    human_description: {en_US: Echo a text message}
+    form: llm
+  - name: blob
+    type: number
+    label: {en_US: Bytes}
+    human_description: {en_US: Return a binary message of this size}
+    min: 0
+    precision: 0
+    form: llm
+extra:
+  python:
+    source: actions.py

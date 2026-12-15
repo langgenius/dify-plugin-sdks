@@ -42,7 +42,8 @@ markdown_extensions:
 docs_dir: docs
 
 nav:
-  - Schema Documentation: schema.md
+  - Overview: index.md
+  - Schema reference: schema.md
 
 plugins:
   - search

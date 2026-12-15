@@ -2,10 +2,9 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlencode
 
-from werkzeug import Request
-
 from dify_plugin.entities.datasource import DatasourceOAuthCredentials
 from dify_plugin.interfaces.datasource import DatasourceProvider
+from werkzeug import Request
 
 
 class ContractDatasourceProvider(DatasourceProvider):

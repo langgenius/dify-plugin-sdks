@@ -2,8 +2,6 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlencode
 
-from werkzeug import Request
-
 from dify_plugin.entities import I18nObject, ParameterOption
 from dify_plugin.entities.oauth import (
     OAuthCredentials,
@@ -13,6 +11,7 @@ from dify_plugin.entities.oauth import (
 from dify_plugin.entities.provider_config import CredentialType
 from dify_plugin.entities.trigger import Subscription, UnsubscribeResult
 from dify_plugin.interfaces.trigger import TriggerSubscriptionConstructor
+from werkzeug import Request
 
 
 class ContractConstructor(TriggerSubscriptionConstructor):

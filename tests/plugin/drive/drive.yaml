@@ -1,0 +1,15 @@
+identity:
+  author: sdk_tests
+  name: drive
+  label: {en_US: Files}
+  description: {en_US: Download a file}
+  icon: icon.svg
+provider_type: online_drive
+credentials_schema:
+  - name: chunks
+    type: boolean
+    label: {en_US: This Pipeline can reassemble chunks}
+    required: false
+datasources: [file.yaml]
+extra:
+  python: {source: drive.py}

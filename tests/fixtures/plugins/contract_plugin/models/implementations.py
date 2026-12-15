@@ -1,8 +1,6 @@
 from collections.abc import Generator, Mapping, Sequence
 from typing import IO, Literal
 
-from pydantic import JsonValue
-
 import dify_plugin as sdk
 from dify_plugin.entities.model import EmbeddingInputType
 from dify_plugin.entities.model.llm import (
@@ -29,6 +27,7 @@ from dify_plugin.entities.model.text_embedding import (
     TextEmbeddingResult,
 )
 from dify_plugin.errors.model import InvokeError
+from pydantic import JsonValue
 
 
 class ContractCredentials:

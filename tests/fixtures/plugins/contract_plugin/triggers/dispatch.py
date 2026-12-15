@@ -1,9 +1,8 @@
-from triggers.constructor import ContractConstructor
-from werkzeug import Request, Response
-
 from dify_plugin.entities.trigger import EventDispatch, Subscription
 from dify_plugin.errors.trigger import TriggerValidationError
 from dify_plugin.interfaces.trigger import Trigger
+from triggers.constructor import ContractConstructor
+from werkzeug import Request, Response
 
 __all__ = ["ContractConstructor", "ContractTrigger"]
 

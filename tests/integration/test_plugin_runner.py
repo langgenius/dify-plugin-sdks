@@ -1,27 +1,32 @@
-import os
+import subprocess  # ruff: ignore[suspicious-subprocess-import]
+import sys
 import threading
+import time
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Self
 
-import gevent
 import pytest
-from pydantic import BaseModel, RootModel
+from pydantic import BaseModel, RootModel, ValidationError
 
-from dify_plugin.config.integration_config import IntegrationConfig
-from dify_plugin.core.entities.plugin.request import (
-    ModelActions,
-    ModelInvokeRerankRequest,
-    PluginAccessAction,
-    PluginInvokeType,
-    ToolActions,
-    ToolInvokeRequest,
+from dify_plugin_sdk.integration import (
+    IntegrationConfig,
+    PluginRunner,
+    PluginStoppedError,
+    run,
 )
-from dify_plugin.integration import run as runner_module
-from dify_plugin.integration.exc import PluginStoppedError
-from dify_plugin.integration.run import PluginRunner
+from dify_plugin_sdk.model_actions import RerankCall
+from dify_plugin_sdk.tool_actions import ToolInvokeRequest
 
-pytestmark = pytest.mark.integration
+
+@pytest.fixture
+def config(tmp_path: Path) -> IntegrationConfig:
+    cli = tmp_path / "dify-plugin"
+    source = Path(__file__).parents[1] / "fixtures" / "plugin_cli.py"
+    cli.write_text(f"#!{sys.executable}\n" + source.read_text())
+    cli.chmod(0o700)
+    return IntegrationConfig(dify_cli_path=str(cli), _env_file=None)
 
 
 class Payload(BaseModel):
@@ -30,82 +35,36 @@ class Payload(BaseModel):
 
 def _invoke(runner: PluginRunner, value: str = "hello") -> Generator[Payload]:
     return runner.invoke(
-        PluginInvokeType.Tool,
-        ToolActions.InvokeTool,
-        payload=Payload(value=value),
-        response_type=Payload,
+        "tool", "invoke_tool", payload=Payload(value=value), response_type=Payload
     )
 
 
-def _assert_pipes_closed(runner: PluginRunner) -> None:
-    # gevent defers os.close until the next event loop iteration.
-    gevent.sleep(0.001)
-    for pipe in (
-        runner.stdout_pipe_read,
-        runner.stdout_pipe_write,
-        runner.stderr_pipe_read,
-        runner.stderr_pipe_write,
-        runner.stdin_pipe_read,
-        runner.stdin_pipe_write,
-    ):
-        with pytest.raises(OSError, match="Bad file descriptor"):
-            os.fstat(pipe)
-
-
-def test_child_exit_unblocks_pending_invocation(local_cli: str) -> None:
-    with (
-        PluginRunner(
-            IntegrationConfig(dify_cli_path=local_cli, _env_file=None),
-            "fixture.difypkg",
-            extra_args=["--scenario", "exit-on-invoke"],
-        ) as runner,
-        gevent.Timeout(2, AssertionError("Invocation did not notice child exit")),
-        pytest.raises(PluginStoppedError),
-    ):
-        list(_invoke(runner))
+def _assert_stopped(process: subprocess.Popen[bytes]) -> None:
+    assert process.returncode is not None
+    assert process.stdin
+    assert process.stdin.closed
+    assert process.stdout
+    assert process.stdout.closed
 
 
 @pytest.mark.parametrize("scenario", ["echo", "mixed", "stderr", "stderr-error"])
-def test_runner_reads_local_cli_protocol(local_cli: str, scenario: str) -> None:
-    read_pipes: set[int] = set()
-
-    class Runner(PluginRunner):
-        def _message_reader(self, pipe: int) -> None:
-            assert pipe == self.stdout_pipe_read
-            super()._message_reader(pipe)
-
-        def _read_async(self, fd: int) -> bytes:
-            read_pipes.add(fd)
-            return super()._read_async(fd)
-
-    with (
-        Runner(
-            IntegrationConfig(dify_cli_path=local_cli, _env_file=None),
-            "fixture.difypkg",
-            extra_args=["--scenario", scenario],
-        ) as runner,
-        gevent.Timeout(2, AssertionError("Invocation stopped responding")),
-    ):
+def test_runner_reads_local_cli_protocol(
+    config: IntegrationConfig, scenario: str
+) -> None:
+    with PluginRunner(config, "fixture.difypkg", ["--scenario", scenario]) as runner:
         assert list(_invoke(runner, "你好")) == [Payload(value="你好")]
-        assert read_pipes == {runner.stdout_pipe_read}
-        assert runner.process.stdin is None
-        assert runner.process.stdout is None
-        assert runner.process.stderr is None
-    assert runner.process.poll() is not None
-    assert not runner.stdout_reader.is_alive()
-    _assert_pipes_closed(runner)
+    _assert_stopped(runner.process)
+    assert not runner._reader.is_alive()
 
 
 @pytest.mark.parametrize(
     ("access_type", "access_action", "payload_type", "payload"),
     [
         (
-            PluginInvokeType.Tool,
-            ToolActions.InvokeTool,
+            "tool",
+            "invoke_tool",
             ToolInvokeRequest,
             {
-                "type": "tool",
-                "action": "invoke_tool",
                 "user_id": "tool-user",
                 "provider": "json_process",
                 "tool": "parse",
@@ -119,12 +78,10 @@ def test_runner_reads_local_cli_protocol(local_cli: str, scenario: str) -> None:
             },
         ),
         (
-            PluginInvokeType.Model,
-            ModelActions.InvokeRerank,
-            ModelInvokeRerankRequest,
+            "model",
+            "invoke_rerank",
+            RerankCall,
             {
-                "type": "model",
-                "action": "invoke_rerank",
                 "user_id": "model-user",
                 "provider": "openrouter",
                 "model_type": "rerank",
@@ -140,20 +97,15 @@ def test_runner_reads_local_cli_protocol(local_cli: str, scenario: str) -> None:
     ids=["tool", "model"],
 )
 def test_runner_preserves_cli_request_fields(
-    local_cli: str,
-    access_type: PluginInvokeType,
-    access_action: PluginAccessAction,
+    config: IntegrationConfig,
+    access_type: str,
+    access_action: str,
     payload_type: type[BaseModel],
     payload: dict,
 ) -> None:
-    with (
-        PluginRunner(
-            IntegrationConfig(dify_cli_path=local_cli, _env_file=None),
-            "fixture.difypkg",
-            extra_args=["--scenario", "record-request"],
-        ) as runner,
-        gevent.Timeout(2, AssertionError("Invocation stopped responding")),
-    ):
+    with PluginRunner(
+        config, "fixture.difypkg", ["--scenario", "record-request"]
+    ) as runner:
         (response,) = runner.invoke(
             access_type,
             access_action,
@@ -162,61 +114,70 @@ def test_runner_preserves_cli_request_fields(
         )
     wire = response.root
     assert wire.pop("invoke_id")
-    assert wire == {
-        "type": payload["type"],
-        "action": payload["action"],
-        "request": payload,
-    }
+    assert wire == {"type": access_type, "action": access_action, "request": payload}
 
 
-def test_runner_routes_interleaved_invocations(local_cli: str) -> None:
+def test_runner_routes_interleaved_invocations(config: IntegrationConfig) -> None:
+    values = ["a" * 100_000, "b" * 100_000]
+    with (
+        ThreadPoolExecutor(max_workers=2) as executor,
+        PluginRunner(config, "fixture.difypkg", ["--scenario", "reverse"]) as runner,
+    ):
+        results = list(executor.map(lambda value: list(_invoke(runner, value)), values))
+    assert results == [[Payload(value=value)] * 2 for value in values]
+
+
+def test_context_exit_unblocks_pending_workers(config: IntegrationConfig) -> None:
     with (
         ThreadPoolExecutor(max_workers=2) as executor,
         PluginRunner(
-            IntegrationConfig(dify_cli_path=local_cli, _env_file=None),
-            "fixture.difypkg",
-            extra_args=["--scenario", "reverse"],
+            config, "fixture.difypkg", ["--scenario", "no-response"]
         ) as runner,
-        gevent.Timeout(2, AssertionError("Concurrent invocations stopped responding")),
     ):
-        results = list(
-            executor.map(lambda text: list(_invoke(runner, text)), ["a", "b"])
-        )
-    assert results == [[Payload(value="a")], [Payload(value="b")]]
+        streams = [_invoke(runner, text) for text in ("a", "b")]
+        assert [next(stream).value for stream in streams] == ["a", "b"]
+        pending = [executor.submit(next, stream) for stream in streams]
+    for result in pending:
+        with pytest.raises(PluginStoppedError):
+            result.result()
+    assert not runner._pending
+    _assert_stopped(runner.process)
 
 
-@pytest.mark.timeout(5)
-def test_timeout_closes_runner_before_waiting_for_invocation_workers(
-    local_cli: str,
-) -> None:
+def test_child_exit_unblocks_pending_invocation(config: IntegrationConfig) -> None:
     with (
-        pytest.raises(TimeoutError, match="No invocation response"),
-        ThreadPoolExecutor(max_workers=2) as executor,
         PluginRunner(
-            IntegrationConfig(dify_cli_path=local_cli, _env_file=None),
-            "fixture.difypkg",
-            extra_args=["--scenario", "no-response"],
+            config, "fixture.difypkg", ["--scenario", "exit-on-invoke"]
         ) as runner,
-        gevent.Timeout(0.1, TimeoutError("No invocation response")),
+        pytest.raises(PluginStoppedError),
     ):
-        list(executor.map(lambda value: list(_invoke(runner, value)), ["a", "b"]))
-
-    assert runner.process.poll() is not None
-    assert not runner.stdout_reader.is_alive()
-    assert runner.q == {}
+        list(_invoke(runner))
+    _assert_stopped(runner.process)
 
 
-def test_runner_handles_large_requests_and_closed_streams(local_cli: str) -> None:
+def test_closed_input_unblocks_other_calls(config: IntegrationConfig) -> None:
     with PluginRunner(
-        IntegrationConfig(dify_cli_path=local_cli, _env_file=None), "fixture.difypkg"
+        config, "fixture.difypkg", ["--scenario", "closed-input"]
     ) as runner:
+        first = _invoke(runner)
+        assert next(first) == Payload(value="hello")
+        with pytest.raises(PluginStoppedError):
+            list(_invoke(runner))
+        with pytest.raises(PluginStoppedError):
+            next(first)
+    _assert_stopped(runner.process)
+
+
+def test_runner_handles_large_requests_and_closed_streams(
+    config: IntegrationConfig,
+) -> None:
+    with PluginRunner(config, "fixture.difypkg") as runner:
         text = "消息" * 20_000
-        with gevent.Timeout(2, AssertionError("Large invocation stopped responding")):
-            stream = _invoke(runner, text)
-            assert next(stream) == Payload(value=text)
-            stream.close()
-            assert runner.q == {}
-            assert list(_invoke(runner)) == [Payload(value="hello")]
+        stream = _invoke(runner, text)
+        assert next(stream) == Payload(value=text)
+        stream.close()
+        assert not runner._pending
+        assert list(_invoke(runner)) == [Payload(value="hello")]
     with pytest.raises(PluginStoppedError):
         list(_invoke(runner))
 
@@ -229,29 +190,31 @@ def test_runner_handles_large_requests_and_closed_streams(local_cli: str) -> Non
     ],
 )
 def test_runner_propagates_cli_errors(
-    local_cli: str, scenario: str, message: str
+    config: IntegrationConfig, scenario: str, message: str
 ) -> None:
-    with PluginRunner(
-        IntegrationConfig(dify_cli_path=local_cli, _env_file=None),
-        "fixture.difypkg",
-        extra_args=["--scenario", scenario],
-    ) as runner:
-        with (
-            gevent.Timeout(2, AssertionError("Invocation stopped responding")),
-            pytest.raises(ValueError, match=message),
-        ):
+    with PluginRunner(config, "fixture.difypkg", ["--scenario", scenario]) as runner:
+        with pytest.raises(ValueError, match=message):
             list(_invoke(runner))
-        assert runner.q == {}
+        assert not runner._pending
+
+
+def test_invalid_payload_or_response_does_not_break_further_invocations(
+    config: IntegrationConfig,
+) -> None:
+    with PluginRunner(config, "fixture.difypkg") as runner:
+        with pytest.raises(ValidationError, match="action"):
+            list(runner.invoke("tool", "", Payload(value="x"), Payload))
+        with pytest.raises(ValidationError, match="value"):
+            list(runner.invoke("tool", "invoke_tool", RootModel[dict]({}), Payload))
+        assert list(_invoke(runner)) == [Payload(value="hello")]
 
 
 def test_runner_cleans_packaged_source_directory(
-    local_cli: str, tmp_path: Path
+    config: IntegrationConfig, tmp_path: Path
 ) -> None:
     source = tmp_path / "source"
     source.mkdir()
-    with PluginRunner(
-        IntegrationConfig(dify_cli_path=local_cli, _env_file=None), str(source)
-    ) as runner:
+    with PluginRunner(config, str(source)) as runner:
         package = Path(runner.plugin_package_path)
         assert package.read_bytes() == b"local fixture package"
         assert list(_invoke(runner)) == [Payload(value="hello")]
@@ -259,153 +222,90 @@ def test_runner_cleans_packaged_source_directory(
 
 
 @pytest.mark.parametrize(
-    "scenario", ["exit-before-ready", "error-before-ready", "never-ready"]
+    ("scenario", "error", "message"),
+    [
+        ("exit-before-ready", PluginStoppedError, None),
+        ("error-before-ready", ValueError, "startup failed"),
+        ("never-ready", TimeoutError, "Plugin failed to start"),
+        ("reader-failure", RuntimeError, "reader start failed"),
+    ],
 )
-def test_startup_failure_preserves_timeout_and_reaps_process(
-    local_cli: str,
+def test_startup_failure_reaps_process(
+    config: IntegrationConfig,
     scenario: str,
+    error: type[Exception],
+    message: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     processes = []
-    pipes = []
-    pipe = runner_module.os.pipe
-    popen = runner_module.subprocess.Popen
 
-    def record_pipe() -> tuple[int, int]:
-        descriptors = pipe()
-        pipes.extend(descriptors)
-        return descriptors
-
-    def record_process(
-        *args: object, **kwargs: object
-    ) -> runner_module.subprocess.Popen[bytes]:
-        process = popen(*args, **kwargs)
-        processes.append(process)
-        return process
-
-    config = IntegrationConfig(dify_cli_path=local_cli, _env_file=None)
-    monkeypatch.setattr(runner_module.os, "pipe", record_pipe)
-    monkeypatch.setattr(runner_module.subprocess, "Popen", record_process)
-    semaphore = runner_module.Semaphore(0)
-    acquire = semaphore.acquire
-
-    def acquire_ready(*, timeout: float) -> bool:
-        assert timeout == 30
-        return acquire(timeout=0.2)
-
-    monkeypatch.setattr(semaphore, "acquire", acquire_ready)
-    monkeypatch.setattr(runner_module, "Semaphore", lambda _value: semaphore)
-    with (
-        gevent.Timeout(2, AssertionError("Constructor did not notice child exit")),
-        pytest.raises(TimeoutError, match="Plugin failed to start within 30 seconds"),
-    ):
-        PluginRunner(config, "fixture.difypkg", extra_args=["--scenario", scenario])
-    assert len(processes) == 1
-    assert processes[0].poll() is not None
-    gevent.sleep(0.001)
-    for fd in pipes[:6]:
-        with pytest.raises(OSError, match="Bad file descriptor"):
-            os.fstat(fd)
-
-
-def test_packaging_failure_removes_temporary_directory(
-    local_cli: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    temporary_paths = []
-    temporary_directory = runner_module.tempfile.TemporaryDirectory
-
-    def record_directory() -> runner_module.tempfile.TemporaryDirectory[str]:
-        directory = temporary_directory()
-        temporary_paths.append(Path(directory.name))
-        return directory
-
-    source = tmp_path / "fail-package"
-    source.mkdir()
-    monkeypatch.setattr(runner_module.tempfile, "TemporaryDirectory", record_directory)
-    with pytest.raises(runner_module.subprocess.CalledProcessError):
-        PluginRunner(
-            IntegrationConfig(dify_cli_path=local_cli, _env_file=None), str(source)
-        )
-    assert len(temporary_paths) == 1
-    assert not temporary_paths[0].exists()
-
-
-def test_runner_waits_for_graceful_shutdown(
-    local_cli: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    gate = tmp_path / "allow-shutdown"
-    runner = PluginRunner(
-        IntegrationConfig(dify_cli_path=local_cli, _env_file=None),
-        "fixture.difypkg",
-        extra_args=["--scenario", "graceful-termination", str(gate)],
-    )
-    wait = runner.process.wait
-
-    def wait_for_exit(timeout: float | None = None) -> int:
-        assert timeout is None
-        return wait(timeout=timeout)
-
-    monkeypatch.setattr(runner.process, "wait", wait_for_exit)
-    closing = gevent.spawn(runner._close)
-    try:
-        with gevent.Timeout(2):
-            while not gate.with_suffix(".started").exists():
-                gevent.sleep(0.01)
-        assert not closing.ready()
-        assert runner.process.poll() is None
-    finally:
-        gate.touch()
-        closing.get(timeout=2)
-    assert gate.with_suffix(".completed").exists()
-    assert runner.process.poll() is not None
-    assert not runner.stdout_reader.is_alive()
-
-
-def test_concurrent_context_exits_wait_for_resource_cleanup(
-    local_cli: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    runner = PluginRunner(
-        IntegrationConfig(dify_cli_path=local_cli, _env_file=None), str(source)
-    )
-    package = Path(runner.plugin_package_path)
-    cleanup_started = threading.Event()
-    allow_cleanup = threading.Event()
-    wait = runner.process.wait
-
-    def delayed_wait(**kwargs: object) -> int:
-        cleanup_started.set()
-        assert allow_cleanup.wait(timeout=2)
-        return wait(**kwargs)
-
-    monkeypatch.setattr(runner.process, "wait", delayed_wait)
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        first = executor.submit(runner.__exit__, None, None, None)
-        assert cleanup_started.wait(timeout=2)
-        second = executor.submit(runner.__exit__, None, None, None)
-        try:
-            with pytest.raises(TimeoutError):
-                second.result(timeout=0.05)
-        finally:
-            allow_cleanup.set()
-            first.result(timeout=2)
-            second.result(timeout=2)
-    assert runner.process.poll() is not None
-    assert not runner.stdout_reader.is_alive()
-    _assert_pipes_closed(runner)
-    assert not package.parent.exists()
-
-
-def test_reader_start_failure_keeps_original_error(
-    local_cli: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config = IntegrationConfig(dify_cli_path=local_cli, _env_file=None)
+    class Process(subprocess.Popen[bytes]):
+        def __enter__(self) -> Self:
+            processes.append(self)
+            return super().__enter__()
 
     def fail_start(_thread: threading.Thread) -> None:
         msg = "reader start failed"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(runner_module.threading.Thread, "start", fail_start)
-    with pytest.raises(RuntimeError, match="reader start failed"):
-        PluginRunner(config, "fixture.difypkg")
+    monkeypatch.setattr(subprocess, "Popen", Process)
+    if scenario == "never-ready":
+        monkeypatch.setattr(run, "_START_TIMEOUT", 0.1)
+    if scenario == "reader-failure":
+        monkeypatch.setattr(threading.Thread, "start", fail_start)
+    with pytest.raises(error, match=message):
+        PluginRunner(config, "fixture.difypkg", ["--scenario", scenario])
+    (process,) = processes
+    _assert_stopped(process)
+
+
+def test_packaging_failure_removes_temporary_directory(
+    config: IntegrationConfig, tmp_path: Path
+) -> None:
+    source = tmp_path / "fail-package"
+    source.mkdir()
+    with pytest.raises(subprocess.CalledProcessError):
+        PluginRunner(config, str(source))
+    package = Path((source / "output").read_text(encoding="utf-8"))
+    assert not package.parent.exists()
+
+
+def test_concurrent_context_exits_wait_for_graceful_shutdown(
+    config: IntegrationConfig, tmp_path: Path
+) -> None:
+    gate = tmp_path / "allow-shutdown"
+    runner = PluginRunner(
+        config,
+        str(tmp_path),
+        extra_args=["--scenario", "graceful-termination", str(gate)],
+    )
+    package = Path(runner.plugin_package_path)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(runner.__exit__, None, None, None)
+        try:
+            while not gate.with_suffix(".started").exists():
+                assert not first.done()
+                time.sleep(0.01)
+            second = executor.submit(runner.__exit__, None, None, None)
+            with pytest.raises(TimeoutError):
+                second.result(timeout=0.05)
+            assert runner.process.poll() is None
+        finally:
+            gate.touch()
+        first.result(timeout=2)
+        second.result(timeout=2)
+    assert gate.with_suffix(".completed").exists()
+    _assert_stopped(runner.process)
+    assert not runner._reader.is_alive()
+    assert not package.parent.exists()
+
+
+def test_close_kills_unresponsive_cli(
+    config: IntegrationConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "_STOP_TIMEOUT", 0.1)
+    with PluginRunner(
+        config, "fixture.difypkg", ["--scenario", "ignore-termination"]
+    ) as runner:
+        assert list(_invoke(runner)) == [Payload(value="hello")]
+    _assert_stopped(runner.process)
