@@ -10,7 +10,8 @@ This file provides guidance for agents working with code in this repository.
 
 ```bash
 just test                              # Run SDK tests
-uv run pytest tests/specific_test.py   # Run specific test
+just test tests/test_tool_actions.py   # Run the tool action tests
+just coverage                          # Check line and branch coverage
 ```
 
 **Linting and Formatting:**
@@ -24,7 +25,7 @@ just fmt                               # Apply formatting fixes
 **Documentation Generation:**
 
 ```bash
-just docs                              # Generate schema documentation
+just docs                              # Generate the overview and schema reference
 ```
 
 **Build and Environment:**
@@ -39,39 +40,37 @@ just clean                             # Remove local build/test artifacts
 
 ### Repository Structure
 
-- **Root Level:** Python SDK package, project metadata, and tests
-- **`src/dify_plugin/`:** Main Python SDK implementation
+- `pyproject.toml` defines the `dify-plugin-sdk` distribution.
+- `src/dify_plugin_sdk/` contains the Python SDK.
+- `tests/` contains SDK tests, plugin fixtures, and acceptance checks.
 
 ### Core SDK Architecture
 
-The Dify Plugin SDK follows a modular architecture with clear separation of concerns:
+The async interfaces in `dify_plugin_sdk` and synchronous interfaces in `dify_plugin_sdk.sync` share one `Plugin` runtime and the same data models.
 
-#### Core Components (`src/dify_plugin/core/`)
+#### Core Components (`src/dify_plugin_sdk/`)
 
-- **`runtime.py`:** Session management and backwards invocation system
-- **`plugin_executor.py`:** Main execution engine for plugin operations
-- **`plugin_registration.py`:** Plugin discovery and registration system
-- **`server/`:** Multi-protocol communication layer (stdio, TCP, serverless)
+- `plugin.py` runs the asyncio event loop, manages connections and dispatches requests.
+- `session.py` manages each session and reverse calls to Dify.
+- `registration.py` loads plugin declarations and handlers.
+- `config.py` defines runtime settings in `DifyPluginEnv`.
 
-#### Plugin Types (`src/dify_plugin/interfaces/`)
+#### Plugin Types
 
-- **`model/`:** AI model integrations (LLM, embedding, TTS, etc.)
-- **`tool/`:** Tool providers and individual tools
-- **`agent/`:** Agent strategy implementations
-- **`endpoint/`:** HTTP endpoint handlers
-- **`trigger/`:** Event trigger handlers
+- `model.py` and `model_modal.py` define model interfaces.
+- `tool.py`, `agent.py`, `endpoint.py` and `trigger.py` define tools, agent strategies, endpoints and triggers.
+- `datasource.py` and `drive.py` define datasource interfaces.
 
 #### Communication Patterns
 
-1. **Local Install:** stdio-based communication for development
-2. **Remote Install:** TCP-based communication for production deployment
-3. **Serverless:** HTTP-based communication for serverless environments
+1. `local` uses the daemon's stdio connection in `plugin.py`.
+2. `remote` connects to the daemon over TCP in `remote.py`.
+3. `serverless` serves HTTP in `serverless.py`.
 
 #### Plugin Manifest System
 
-- **`manifest.yaml`:** Plugin metadata and configuration
-- **Version Management:** Semantic versioning with compatibility matrix
-- **Runtime Configuration:** Memory limits, permissions, language requirements
+- `manifest.yaml` declares plugin metadata, provider paths, permissions and the Python entrypoint.
+- `manifest.py` validates the manifest and `declarations.py` loads plugin YAML and Python implementations.
 
 ### Key Architectural Patterns
 
@@ -79,12 +78,12 @@ The Dify Plugin SDK follows a modular architecture with clear separation of conc
 
 - Each plugin operation runs in a `Session` context
 - Sessions provide access to invocations (model, tool, app, storage, file)
-- Backwards invocation allows plugins to call Dify services
+- Reverse invocations allow plugins to call Dify services
 
 #### Multi-Modal Communication
 
 - **Full-duplex:** Real-time bidirectional communication (Local/Remote)
-- **HTTP streaming:** Server-sent events for serverless environments
+- **HTTP streaming:** Newline-delimited JSON frames for serverless environments
 - **Blob handling:** Chunked transfer for large binary data
 
 #### Provider-Tool Architecture
@@ -95,9 +94,9 @@ The Dify Plugin SDK follows a modular architecture with clear separation of conc
 
 ## Version Management
 
-- **SDK Version:** Defined by `[project].version` in `pyproject.toml` (semantic versioning)
-- **Manifest Version:** Plugin compatibility version (currently 0.0.2)
-- **Minimum Dify Version:** Required Dify version for plugin features
+- `[project].version` in `pyproject.toml` identifies the SDK release.
+- `version` in `manifest.yaml` identifies the plugin release.
+- `meta.version` identifies the manifest schema and `meta.minimum_dify_version` declares the earliest supported Dify version.
 
 ## Development Workflow
 

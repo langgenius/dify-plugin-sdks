@@ -34,13 +34,12 @@ jobs:
       - name: Install dependencies and run tests
         run: |
           uv sync --locked
-          just coverage
           uv venv --python .venv/bin/python "$RUNNER_TEMP/published-sdk"
-          uv export --locked --no-dev --no-emit-project --no-hashes --quiet -o "$RUNNER_TEMP/sdk-constraints.txt"
-          uv pip install --python "$RUNNER_TEMP/published-sdk/bin/python" -c "$RUNNER_TEMP/sdk-constraints.txt" dify-plugin==0.11.1
-          DIFY_TEST_RELEASE_PYTHON="$RUNNER_TEMP/published-sdk/bin/python" just coverage-async
-          just build-async
-          just test-async-forward "$RUNNER_TEMP/published-sdk/bin/python" packages/dify-plugin-async/dist/*.whl
+          export DIFY_TEST_RELEASE_PYTHON="$RUNNER_TEMP/published-sdk/bin/python"
+          uv pip install --python "$DIFY_TEST_RELEASE_PYTHON" -c tests/acceptance/release-0.11.1.txt dify-plugin==0.11.1
+          just coverage
+          just build
+          just test-forward "$DIFY_TEST_RELEASE_PYTHON" dist/*.whl
 
       - name: Upload test reports
         if: always()

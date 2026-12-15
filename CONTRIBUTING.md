@@ -1,24 +1,17 @@
 # Contributing to Dify Plugin SDK
 
-This guide reflects the repository's current local tooling and GitHub Actions
-checks.
-
-Use `just` for routine development. Direct
-[`uv`](https://docs.astral.sh/uv/), `ruff`, `pytest`, and
-[`prek`](https://prek.j178.dev/) usage is still fine when you need a targeted
-command.
+`dify-plugin-sdk` ships the async API in `dify_plugin_sdk` and the synchronous API in `dify_plugin_sdk.sync`.
+Both use the same runtime, data models, lockfile and test suite.
+Run the commands below from the repository root.
 
 ## Development Setup
 
 ### Requirements
 
-- Python 3.12 or 3.13
+- Python 3.12+ (CI tests 3.12 and 3.13)
 - [`uv`](https://docs.astral.sh/uv/)
 - [`just`](https://github.com/casey/just)
 - `git`
-
-The package declares `requires-python = ">=3.12"`. CI currently validates
-Python 3.12 and 3.13.
 
 ### Bootstrap
 
@@ -28,21 +21,11 @@ just dev
 source .venv/bin/activate
 ```
 
-`just dev` will:
-
-- run `uv sync`
-- install [`prek`](https://prek.j178.dev/) Git hooks
-
-The repository uses [`uv`](https://docs.astral.sh/uv/) for dependency and
-virtual environment management. The default development environment includes
-`pytest`, `pytest-cov`, `pytest-mock`, `pytest-httpserver`, `pytest-timeout`,
-`hypothesis`, `trustme`, `ruff`, `ty`, and
-[`prek`](https://prek.j178.dev/).
+`just dev` runs `uv sync` to install the SDK and development dependencies from [`pyproject.toml`](pyproject.toml).
 
 ### Git Hooks
 
-`just dev` installs [`prek`](https://prek.j178.dev/) hooks from
-[`prek.toml`](prek.toml).
+`just dev` installs [`prek`](https://prek.j178.dev/) hooks from [`prek.toml`](prek.toml).
 
 The current hook set includes:
 
@@ -62,36 +45,47 @@ uv run prek list
 uv run prek validate-config
 ```
 
-Use `just` by default. For targeted work, direct tool usage is still fine:
+For targeted checks, select a file or a pytest node ID.
 
 ```bash
-uv run ruff check src/dify_plugin/path.py
-just test tests/path/test_file.py -k keyword
-uv run prek run -a
+uv run ruff check src/dify_plugin_sdk/tool.py
+just test tests/test_tool_actions.py
 ```
 
 ## Testing and Validation
 
-Use these commands for normal development:
+- `just fmt` (also `just format`) runs `uv run ruff format`.
+- `just lint` runs `just fmt`, then `uv run ruff check --fix`.
+- `just check` checks the lockfile, formatting and linting without applying fixes.
+- `just test` runs the SDK tests.
+- `just coverage` requires at least 95% line coverage and 95% branch coverage across the SDK.
+- `just build` writes the source distribution and wheel to `dist/`.
+- `just docs` prepares the README and schema reference in `.mkdocs/docs/index.md` and `.mkdocs/docs/schema.md`.
+- `just clean` removes local build, documentation, test and lint artifacts.
 
-- `just fmt` (also `just format`): run `uv run ruff format`
-- `just lint`: run `just fmt`, then `uv run ruff check --fix`
-- `just check`: run `uv lock --check`, `ruff format --check --diff`, and `ruff check`
-- `just test`: run the SDK tests
-- Run `just coverage` to check the synchronous SDK and its runtime and HTTP coverage gates.
-- Run `just coverage-async` to check the async SDK.
-  Line coverage and branch coverage must each reach 95%.
-  CI sets `DIFY_TEST_RELEASE_PYTHON` to an interpreter with `dify-plugin==0.11.1` installed for comparison tests.
-- `just build`: build source and wheel distributions
-- `just docs`: generate schema documentation into `.mkdocs/docs/schema.md`
-- `just clean`: remove local build, test, and lint artifacts
-
-Notes:
-
-- `just check` is the non-mutating validation entrypoint used by PR checks and Git hooks.
-- If you change dependencies, refresh and commit [`uv.lock`](uv.lock) before opening a pull request.
+If you change dependencies, refresh and commit [`uv.lock`](uv.lock) before opening a pull request.
 
 Run `just check` for every change, plus `just test` for behavior changes, `just build` for packaging changes, and `just docs` for schema changes.
+
+### Compare with the released SDK
+
+Use a separate interpreter for the published `dify-plugin==0.11.1` and its [pinned dependencies](tests/acceptance/release-0.11.1.txt).
+Set `DIFY_TEST_RELEASE_PYTHON` to include comparison tests in `just test` or `just coverage`.
+
+```bash
+release_env=$(mktemp -d)
+uv venv --python 3.12 "$release_env"
+uv pip install --python "$release_env/bin/python" -c tests/acceptance/release-0.11.1.txt 'dify-plugin==0.11.1'
+export DIFY_TEST_RELEASE_PYTHON="$release_env/bin/python"
+just coverage
+just build
+just test-forward "$DIFY_TEST_RELEASE_PYTHON" dist/*.whl
+```
+
+`just test-forward` installs the wheel and compares async and synchronous plugin responses with the release across all 38 forward actions.
+Pass a single wheel path if `dist/` contains multiple builds.
+On Linux, run `just test-daemon /path/to/dify-plugin-daemon` with a daemon checkout and Go to exercise plugin packaging and installation.
+See the [forward action](tests/acceptance/README.md), [daemon image](tests/daemon/README.md) and [Dify product](tests/dify/README.md) checks for details.
 
 ### CI Checks
 
@@ -99,13 +93,10 @@ Pull requests targeting `main` currently run these checks:
 
 1. PR title validation with `amannn/action-semantic-pull-request`
 2. `just check` on Python 3.12, including `uv.lock` freshness validation
-3. `just coverage` and `just coverage-async` on Python 3.12 and 3.13 through the reusable test workflow
+3. Coverage and wheel comparison tests on Python 3.12 and 3.13 through the reusable test workflow
 
 Pushes to `main` also run the MkDocs workflow.
 It runs `just docs` on Python 3.12 and deploys `.mkdocs` to GitHub Pages.
-
-Keep local workflow aligned with those checks.
-A green local `just check` plus `just test` is useful, but it is not a complete substitute for CI because CI also validates PR titles and a Python version matrix.
 
 ## Git Commits
 
@@ -218,11 +209,16 @@ Release tags use the `v` prefix and are intended to be created from `main`
 after the version bump pull request has been merged. The pushed tag must match
 `[project].version` in [`pyproject.toml`](pyproject.toml).
 
-Pushing `vX.Y.Z` triggers the release workflow. It:
+Before the first release, configure Trusted Publishing for `dify-plugin-sdk` on TestPyPI and PyPI.
+Run `just test -q tests/acceptance/tls_release.py` to check TLS cleanup separately from the regular suite.
+The release workflow requires this check to pass.
+GitHub marks alpha, beta, release candidate and development versions as prereleases.
+
+Pushing a matching version tag triggers the release workflow, which
 
 1. verifies the tag matches `pyproject.toml` and points to a commit reachable
    from `main`
-2. runs tests before building release distributions
+2. runs the test matrix and strict TLS checks before building release distributions
 3. builds source and wheel distributions with `just build`
 4. creates or updates a GitHub draft release
 5. publishes the same build artifacts to TestPyPI

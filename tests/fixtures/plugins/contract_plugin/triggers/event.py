@@ -1,12 +1,11 @@
 from collections.abc import Mapping
 from typing import Any
 
-from werkzeug import Request
-
 from dify_plugin.entities import I18nObject, ParameterOption
 from dify_plugin.entities.trigger import Variables
 from dify_plugin.errors.trigger import EventIgnoreError
 from dify_plugin.interfaces.trigger import Event
+from werkzeug import Request
 
 
 class ContractEvent(Event):

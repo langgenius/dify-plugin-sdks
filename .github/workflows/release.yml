@@ -20,6 +20,7 @@ jobs:
     outputs:
       tag: ${{ steps.verify.outputs.tag }}
       version: ${{ steps.verify.outputs.version }}
+      prerelease: ${{ steps.verify.outputs.prerelease }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,6 +52,11 @@ jobs:
 
           printf 'tag=%s\n' "${tag}" >> "${GITHUB_OUTPUT}"
           printf 'version=%s\n' "${version}" >> "${GITHUB_OUTPUT}"
+          prerelease=false
+          if [[ "${version}" =~ (a|b|rc|\.dev)[0-9]+ ]]; then
+            prerelease=true
+          fi
+          printf 'prerelease=%s\n' "${prerelease}" >> "${GITHUB_OUTPUT}"
 
   test:
     name: Test
@@ -78,6 +84,9 @@ jobs:
 
       - name: Install just
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+
+      - name: Verify TLS connection cleanup
+        run: just test -q tests/acceptance/tls_release.py
 
       - name: Build distributions
         run: just build
@@ -110,6 +119,7 @@ jobs:
           tag: ${{ needs.verify-tag.outputs.tag }}
           name: ${{ needs.verify-tag.outputs.tag }}
           draft: true
+          prerelease: ${{ needs.verify-tag.outputs.prerelease }}
           allowUpdates: true
           artifacts: dist/*
           artifactErrorsFailBuild: true
@@ -128,7 +138,7 @@ jobs:
       - publish-github-draft
     environment:
       name: testpypi
-      url: https://test.pypi.org/project/dify-plugin/${{ needs.verify-tag.outputs.version }}/
+      url: https://test.pypi.org/project/dify-plugin-sdk/${{ needs.verify-tag.outputs.version }}/
     permissions:
       id-token: write
     steps:
@@ -153,7 +163,7 @@ jobs:
       - publish-testpypi
     environment:
       name: pypi
-      url: https://pypi.org/project/dify-plugin/${{ needs.verify-tag.outputs.version }}/
+      url: https://pypi.org/project/dify-plugin-sdk/${{ needs.verify-tag.outputs.version }}/
     permissions:
       contents: write
       id-token: write
@@ -173,7 +183,8 @@ jobs:
           tag: ${{ needs.verify-tag.outputs.tag }}
           allowUpdates: true
           draft: false
-          makeLatest: true
+          prerelease: ${{ needs.verify-tag.outputs.prerelease }}
+          makeLatest: ${{ needs.verify-tag.outputs.prerelease == 'false' }}
           omitBodyDuringUpdate: true
           omitNameDuringUpdate: true
           skipIfReleaseExists: true

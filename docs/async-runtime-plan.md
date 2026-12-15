@@ -1,20 +1,18 @@
 # Dify Plugin SDK 原生异步运行时方案
 
-2026-12-15 更新。异步 SDK 已从与发布版 0.11.1 一致的 `origin/main` 独立实现，当前本地候选为 `dify-plugin-async==0.12.0a1`。
-此前的同步 HTTPX2 探索提供了需要对照的行为，运行时、HTTP 实现和插件用例在独立包中重写。[同步探索 PR #415](https://github.com/langgenius/dify-plugin-sdks/pull/415)
-已在四个发布标签的 daemon 上安装并运行 Tool、模型和网盘的独立插件包；镜像与宿主测试的范围见 §11.6、§11.7。
-§11.6 记录 11 月冻结包的产品验收，§11.7 记录 12 月的协议复查，§11.8 记录依赖下限及安装验证，§11.9 记录完整正向动作的对照结果。
-§11.16 记录本轮安装包的协议、产品、性能和发布检查。
-插件作者迁移模型钩子和反向调用时，参见[当前接口和示例](../packages/dify-plugin-async/README.md)。
+当前项目从仓库根目录构建 Dify Plugin SDK，发行名为 `dify-plugin-sdk`，本地版本为 `0.12.0a1`。
+插件作者默认从 `dify_plugin_sdk` 导入异步接口，也可以从 `dify_plugin_sdk.sync` 导入同步接口。
+两种写法使用同一个 asyncio 运行时、同一套数据模型和同一份 daemon 协议，参见[接口和示例](../README.md)。
+旧插件继续使用已发布的 `dify-plugin` 版本。
+§11.1 至 §11.17 保留各次实验的原始包名和结果，涉及产品、镜像和性能的历史记录仅适用于当时的候选包。
+§11.18 记录合并到根项目后的验证范围。
 
 **可行性有一个已复现的产品限制。** 对同一组在线网盘下载分块，Dify 1.20.0 能还原文件，1.17.1、1.18.0 和 1.19.0 的 Pipeline 却会返回成功且 `file=None`。
 第 3.2 节给出保留旧版合法下载的策略和发布条件。
-当前 Linux stdio 实现覆盖发布版全部 38 个正向动作。
-本轮 wheel 已通过 0.11.1 插件进程的协议对照、daemon 0.6.17 本地安装和 Dify 1.20.0 配套 daemon 0.6.15 的产品验收。
-0.6.10 的管理 API 能发起其中 37 个动作，OAuth 撤销的版本要求见 §11.9。
-真实 Dify 产品侧已验证新旧 Tool 双向互调、存储、LLM 和在线网盘。
-已实现 TCP、Serverless HTTP 和 Session 的 App、工作流节点、摘要与非 LLM 模型接口。
-Linux 本地持续负载对照通过。正式发布仍受 9 项 TLS 失败阻断，目标 Serverless 平台也需独立部署验证。
+协议验收以发布版 0.11.1 的实际进程输出为基准，覆盖 stdio 上的 38 个正向动作。
+daemon 0.6.10 的管理 API 能发起其中 37 个动作，OAuth 撤销的版本要求见 §11.9。
+TCP、Serverless HTTP、反向调用和资源回收有独立测试。
+正式发布仍受 TLS 连接清理问题阻断，目标 Serverless 平台也需独立部署验证。
 
 ## 1. 出发点与明确要求
 
@@ -44,6 +42,7 @@ gevent 在受检 SDK 中承担运行时基础设施的职责。
 | 要求 | 本次采用的口径 | 明确日期 |
 | --- | --- | --- |
 | 全面原生异步 | SDK 整体迁到 asyncio，移除 gevent；插件开发接口采用原生 async/await，允许这部分发生破坏性变化。 | 10-12、11-02、11-09 |
+| 同步开发接口 | Dify Plugin SDK 只构建一个 wheel。默认导入异步接口，同步插件使用单独的 `dify_plugin_sdk.sync` 命名空间。 | 12-15 |
 | 统一 HTTP 生态 | 使用 HTTPX2 的原生客户端、响应、流和异常，不要求新插件继续复用旧 Requests/HTTPX 接口或数据类型；必要时调整相关依赖。 | 11-02 |
 | 正常使用兼容 | 正常 HTTP 行为、关键产品接口和基本功能保持兼容；完整结果、消息、文件及关键调用链不能因迁移受损。 | 11-02、11-09、11-11 |
 | 新旧插件双向可用 | 支持范围内的旧产品能安装并使用新插件，新产品也能安装并使用旧插件，同一部署允许混跑。 | 11-09、11-11 |
@@ -65,7 +64,7 @@ gevent 在受检 SDK 中承担运行时基础设施的职责。
 
 独立分发与导入名、Dify 兼容下限、ASGI 接入方式及具体资源管理方案，是为满足上述要求形成的设计选择。
 项目负责人授权选择一个不过旧的兼容下限，本轮采用 Dify 1.17.1；这不是其直接指定的版本号。
-`dify-plugin-async` / `dify_plugin_async` 是工作名称，具体名称、依赖版本、支持平台和容量参数须在实施前确认。
+新版本使用 `dify-plugin-sdk` 和 `dify_plugin_sdk`，发布前须核对 PyPI 与 TestPyPI 的 Trusted Publisher 配置。
 本轮没有确认具体吞吐提升比例或延迟目标，性能收益须由同环境对照测试证明。
 
 ## 2. 调研结论与成立条件
@@ -95,7 +94,8 @@ gevent 在受检 SDK 中承担运行时基础设施的职责。
 支持范围内的旧产品和原配 daemon 可以安装新异步包，新产品和 daemon 可以安装旧同步包；同一部署也可以混跑两种插件。
 各包使用与源码匹配的 SDK、依赖环境和进程，兼容承诺不要求两套 Python 接口在同一进程中混用。
 正常 HTTP 行为、业务参数、产品功能、消息格式及合法长流继续可用。
-新 SDK 的 Python 接口采用 `await`、异步迭代和显式关闭作用域。
+新 SDK 默认采用 `await`、异步迭代和显式关闭作用域。
+同步接口使用普通函数、迭代器和 `with` 管理反向调用。
 
 | 组件 | 交付范围 |
 | --- | --- |
@@ -171,7 +171,7 @@ Dify 1.20.0 的凭据服务已实际保存该值，草稿 API 与已发布 worke
 | HTTP | 使用原生 HTTPX2 `AsyncClient`、响应类型及 HTTPCore2 异步池，通过公开扩展点实现所需 transport/backend。 |
 | serverless | Uvicorn 与薄 ASGI adapter 接入同一循环，服务与客户端在 startup/shutdown 中创建和关闭。 |
 | 阻塞操作 | 仅把确实阻塞循环的计算、文件或依赖调用放入有界执行器，按底层工作实际结束释放容量。 |
-| 发行与导入 | 异步 SDK 使用独立分发名及 Python 导入名，工作名为 `dify-plugin-async` / `dify_plugin_async`；名称在阶段 A 确认，不表示已经注册或发布。 |
+| 发行与导入 | 根项目发行 `dify-plugin-sdk`，异步接口位于 `dify_plugin_sdk`，同步接口位于 `dify_plugin_sdk.sync`。 |
 | 兼容边界 | `dify-plugin` / `dify_plugin` 保持同步合同，破坏该合同的异步版本不发布到原分发名；两类包通过既有协议共存。 |
 | 依赖与平台 | Python 最低版本保持 3.12，CI 覆盖 3.12/3.13；具体依赖版本及承诺支持的平台在阶段 A 固定。 |
 
@@ -200,12 +200,12 @@ flowchart LR
 
 ### 5.1 接口覆盖
 
-标量 I/O 钩子使用协程，流式钩子返回可关闭的 `AsyncGenerator[T, None]`。
+默认接口的标量 I/O 钩子使用协程，流式钩子返回可关闭的 `AsyncGenerator[T, None]`。
 `Registration.dispatch` 把 daemon 动作交给对应注册表，再由 SDK 的公共入口调用插件钩子。
 模型插件实现 `_invoke(self, request)`，轮询和多模态分别实现专用钩子。
 SDK 统一处理参数准备、价格快照、流关闭与异常转换。
 `prepare_request` 是同步钩子，OpenAI 兼容适配器在实际请求、计数和凭据校验前调用它。
-各钩子的参数类型和反向调用示例见[插件迁移指南](../packages/dify-plugin-async/README.md)。
+各钩子的参数类型和反向调用示例见[插件迁移指南](../README.md)。
 
 | 接口 | 迁移要求 |
 | --- | --- |
@@ -229,6 +229,20 @@ provider 中共享的模型 schema 作为只读声明；新建模型实例本身
 Embedding 按输入数核对条数，按提供的 index 还原次序，并校验跨批维度及有限数值。
 本地 token 估算沿用 `encode_ordinary` 对特殊标记文本的处理和现有分段策略，将耗时的分词提交给有界执行器。[模型修订与回归](https://github.com/langgenius/dify-plugin-sdks/commit/99ada637157ca9d581c48acdb09eac0165766cfc)
 
+#### 同步插件的调用和取消
+
+同步插件从 `dify_plugin_sdk.sync` 导入对应的插件基类，入口、请求对象和消息类型仍从 `dify_plugin_sdk` 导入。
+注册时检查同步钩子，拒绝误写的异步凭据校验，并沿用异步插件的发现、校验和序列化流程。
+同步模型提供方通过 `self.models(model_type)` 取得目录，异步提供方使用 `await self.models(model_type)`，两者均能读取同步模型覆写的目录。
+[同步接口](../src/dify_plugin_sdk/sync/)和[同步示例](../tests/plugin/sync_contract/)与异步插件共用同一套验收请求。
+
+[线程桥](../src/dify_plugin_sdk/sync/_bridge.py)在同一线程创建、迭代和关闭同步生成器，只有调用方请求下一项时才继续执行。
+等待反向调用和暂停输出时，线程释放执行名额，避免嵌套模型流或同进程回调占满所有名额。
+每个事件循环允许八个同步插件钩子同时执行，挂起的流仍保留线程，设置 `MAX_WORKER` 时应计入这部分资源。
+反向调用的进入、读取和退出均由原请求任务执行，以保留上下文和取消作用域的先后顺序。
+取消会阻止排队中的钩子启动，仍允许正在退出的流完成清理。
+Python 无法强制中断已运行的阻塞函数，插件需要为同步外部调用设置超时，并在 `finally` 或上下文管理器中释放资源。
+
 ### 5.2 Session 与 File
 
 反向 LLM 调用由 `LLMInvocation` 表达输入。
@@ -237,7 +251,7 @@ Embedding 按输入数核对条数，按提供的 index 还原次序，并校验
 两条路径都根据 `structured_output_schema` 选择普通或结构化调用，空对象也是有效的 schema。
 
 ```python
-from dify_plugin_async import LLMInvocation, LLMResult, LLMResultChunk, Session
+from dify_plugin_sdk import LLMInvocation, LLMResult, LLMResultChunk, Session
 
 
 async def completion(session: Session, request: LLMInvocation) -> LLMResult:
@@ -340,7 +354,7 @@ Python 3.12 的实现使用该版本已有的队列与流能力。
 兼容基线按 SDK 0.11.1 的锁和实际调用点建立。
 模型兼容层和上传对照 Requests 2.34.2，参数 File 下载及反向 HTTP 对照 HTTPX 0.28.1。[发行依赖锁](https://github.com/langgenius/dify-plugin-sdks/blob/v0.11.1/uv.lock)
 历史同步探索锁定 HTTPX2/HTTPCore2 2.16.0，11 月异步候选锁定 2.16.2，12 月 2 日候选锁定 2.17.0，12 月 3 日正向动作候选将 HTTPX2 下限和锁定版本都提高到 2.17.1。
-12 月 5 日的异步候选使用正式版 2.18.0，包含 2.17.0 的流式响应关闭重试修复，握手阶段的资源回收见 §12.1。[异步包依赖锁](../packages/dify-plugin-async/uv.lock)
+12 月 5 日的异步候选使用正式版 2.18.0，包含 2.17.0 的流式响应关闭重试修复，握手阶段的资源回收见 §12.1。[异步包依赖锁](../uv.lock)
 File 下载对显式配置的 NO_PROXY 网段采用当前 HTTPX2 的匹配结果，版本差异和验证见 §11.5。
 
 | 边界 | 实现与验收要求 |
@@ -461,7 +475,7 @@ daemon 在存在 `pyproject.toml` 但缺锁时按镜像配置选择不同依赖�
 | --- | --- |
 | 有效环境 | 发布验收读取实际分发名和版本核验配对；如改动安装器，在有效环境和冷安装两条入口使用同一检查。 |
 | 精确依赖结果 | 新包携带一致的有效锁和由同一锁导出的 requirements；仅有 requirements、没有 pyproject 的包按既有 requirements 路径验收。 |
-| 重新解析 | 缺锁、忽略锁、额外 `--upgrade` 和分支变化后，旧分发仍解析到同步接口，新分发只装异步接口；独立发行保证两者不会因版本号越界混用。 |
+| 重新解析 | 缺锁、忽略锁、额外升级和分支变化后，历史分发仍解析到原来的同步 SDK。新分发同时提供异步和同步接口。 |
 | 材料冲突 | 最终包内声明、锁、requirements 与实际分发必须一致；新异步声明配旧 frozen 锁或旧 requirements 在发布前失败。配套安装器如有配对校验，也要拒绝该组合。 |
 | 多种安装路径 | 默认、镜像、serverless 构建及系统提供的开发安装入口采用同一配对规则，独立核验各分支实际结果。 |
 | serverless | 使用目标部署的真实构建器完成 `.difypkg → Python 镜像`，核对启动入口、依赖与不可变镜像身份。 |
@@ -484,15 +498,14 @@ remote/debug 继续接纳旧注册，其自行启动环境由开发者管理。
 | D：发布验证 | 执行代表性持续负载和平台测试，完成迁移文档、模板、版本说明及部署顺序。 | 基础功能和各自资源合同满足要求，正常负载无回归，首包、尾延迟、吞吐达到阶段 A 门槛，完整组合可回退。 |
 | 独立增强 · daemon 控制与分发 | 可单独交付两方向能力确认、取消、反向 context 绑定和有界分发，限定在 SDK/daemon 内。 | 每项只对实际支持的组合声明。关闭增强后仍通过 B1 至 C 的验收。 |
 
-SDK 改动覆盖导入空间和构建入口、`__init__` 导出、`plugin.py`、`core/runtime.py`、executor/router、Session 上下文、`interfaces/`、`protocol/`、`invocations/`、`file/`、HTTP 工厂与 backend、三个 server、配置、schema 文档、测试 fixtures、`tests/__main__.py`、CI、coverage 配置及依赖锁。
-一并核对文档生成器的模块名单、`python -m` 文档入口、wheel 元数据、发布 workflow 和 PyPI 项目绑定；Python 包名迁移不改插件 CLI 二进制名或 manifest 的 `python` 语言值。
-现有发布 workflow 匹配 `v*`，对照仓库根项目版本、验证提交可从 `origin/main` 到达，发布目标指向 `dify-plugin`。
-11 月 21 日查询 PyPI 和 TestPyPI 的项目 JSON，`dify-plugin-async` 均返回 404。名称可注册性与发布权限仍需确认。
-阶段 A 为异步分发固定独立的标签匹配规则、构建目录和 PyPI Trusted Publisher，分别检查两份 wheel 的 `Name`、导入路径及发布目标。[现行发布流程](https://github.com/langgenius/dify-plugin-sdks/blob/v0.11.1/.github/workflows/release.yml)
-从异步发行线删除 `_gevent`、运行时的 gevent/greenlet 依赖和相关导入副作用，同步更新 daemon 的新插件模板、生成的 Python 最低版本和接口示例。
+根项目使用 `src/dify_plugin_sdk/`、`tests/`、`pyproject.toml` 和一份 `uv.lock`。
+[发布流程](../.github/workflows/release.yml)检查 `v*` 标签和根项目版本，核对目标提交可从 `origin/main` 到达，发布前单独执行严格 TLS 测试。
+在 TestPyPI 和 PyPI 上为 `dify-plugin-sdk` 分别配置发布权限后，才可使用该流程发行新包。
+预发布版本在 GitHub 标为 prerelease。
+CLI 二进制名与 manifest 中的 `python` 语言值保持不变。
 新进程验证导入 SDK 不替换 socket/threading，也不创建后台执行任务。
-异步测试复用 AnyIO pytest 支持并固定 asyncio backend，保留真实子进程、pipe 和 socket 验证。
-开发用 `PluginRunner` 的同步 CLI 控制接口单独验证移除 gevent 后的真实线程、子进程和关闭行为，避免把它的阻塞调用带入插件事件循环。
+使用 AnyIO 的 pytest 插件和 asyncio 后端，保留真实子进程、管道和 socket 验证。
+开发用 `dify_plugin_sdk.integration.PluginRunner` 保留同步 CLI 接口，用子进程测试验证并发调用和关闭行为。
 
 每个 SDK 代码阶段运行 `just check` 和 `just test`，组合候选执行 `just coverage` 与 `just build`，覆盖 Python 3.12/3.13。
 开发文档说明所有必要的 await、异步流关闭、File 读取及元数据 helper 变化，确保示例可运行。
@@ -643,14 +656,14 @@ go test ./internal/core/dify_invocation/calldify \
 ### 11.4 2026-11-23 的实现与验收
 
 `feat/native-async-runtime` 从重新获取的 `origin/main`（`8b1ed457`）建立。
-独立分发使用自己的源码、依赖锁和构建入口。[异步 SDK 与示例](../packages/dify-plugin-async/README.md)
+独立分发使用自己的源码、依赖锁和构建入口。[异步 SDK 与示例](../README.md)
 
 | 实现范围 | 本次取得的结果 |
 | --- | --- |
 | B1 源码目录启动 | 在 Linux、CPython 3.12.13、uv 0.13.9 上，三个 daemon 标签的默认和镜像安装器都从已展开的示例目录安装 wheel 并收到心跳。11 月 24 日复核发现，该入口跳过了归档清单校验。原混合示例在三个版本的正式校验中全部失败，完整安装结果见 §11.5。 |
-| B1 会话与关停 | 两个 Tool 并行等待 storage，按请求 ID 逆序回包后各取回自己的值。复用会话 ID 后取消其中一个，得到一组 error/end，另一个正常结束。子进程与会话测试还覆盖超长行恢复、迟到回包、未消费队列释放，以及取消后仍在运行的阻塞工作占用原有名额。[stdio 测试](../packages/dify-plugin-async/tests/test_stdio.py) · [资源回收测试](../packages/dify-plugin-async/tests/test_lifecycle.py) |
-| B2 首批模型与文件接口 | 回环 HTTP 服务验证了流式首块、并行非流响应、工具调用、思考内容、分次上报的用量、计费、提前截断和取消后的连接关闭。文件经过真实 HTTP 下载、签名 URL 反向调用和 multipart 上传，逐字节核对内容和 MIME。另验证了跨主机重定向不泄露凭据，以及文件与模型路径分别读取对应的 CA 配置。[HTTP 测试](../packages/dify-plugin-async/tests/test_http_calls.py) |
-| B2 网盘 | 能力未知时，3 MiB 加 1 字节仍以单帧成功传输，7 MiB 在输出任何文件帧前显式失败。明确支持重组时，7 MiB 经 8 KiB 分块和空结束块还原，内容与元信息均通过断言。[网盘测试](../packages/dify-plugin-async/tests/test_drive.py) |
+| B1 会话与关停 | 两个 Tool 并行等待 storage，按请求 ID 逆序回包后各取回自己的值。复用会话 ID 后取消其中一个，得到一组 error/end，另一个正常结束。子进程与会话测试还覆盖超长行恢复、迟到回包、未消费队列释放，以及取消后仍在运行的阻塞工作占用原有名额。[stdio 测试](../tests/test_stdio.py) · [资源回收测试](../tests/test_lifecycle.py) |
+| B2 首批模型与文件接口 | 回环 HTTP 服务验证了流式首块、并行非流响应、工具调用、思考内容、分次上报的用量、计费、提前截断和取消后的连接关闭。文件经过真实 HTTP 下载、签名 URL 反向调用和 multipart 上传，逐字节核对内容和 MIME。另验证了跨主机重定向不泄露凭据，以及文件与模型路径分别读取对应的 CA 配置。[HTTP 测试](../tests/test_http_calls.py) |
+| B2 网盘 | 能力未知时，3 MiB 加 1 字节仍以单帧成功传输，7 MiB 在输出任何文件帧前显式失败。明确支持重组时，7 MiB 经 8 KiB 分块和空结束块还原，内容与元信息均通过断言。[网盘测试](../tests/test_drive.py) |
 
 在 SDK 根目录执行以下命令。最后一条的参数是要验证的 daemon 版本的源码目录。
 
@@ -679,19 +692,19 @@ B3 再接入 TCP 和 ASGI，C/D 验收完成后再定正式版本。
 
 | 问题与成因 | 比较的修法 | 选择与验证 |
 | --- | --- | --- |
-| 混合示例在三个 daemon 的 `PreparePackage` 都返回非法清单。以前直接构造 local runtime，完全跳过了这一层。 | 单独加清单单测，或让真实安装器消费通过正式校验的归档。 | 拆成 Tool、模型、网盘三个包，每个包带本次构建的 wheel。测试依次执行打包、校验、从校验返回的字节解压安装、启动和业务请求，能够发现清单、依赖或运行时任一环节的失败。[daemon 验收](../packages/dify-plugin-async/tests/daemon/stdio_test.go) |
-| 只有一个 worker 时，旧实现在 400 个过载请求中只回了 64 组拒绝就以 `QueueFull` 退出，连带中断已接纳的 storage 请求。 | 增大控制队列只会推迟溢出。逐条在 reader 中同步发送拒绝又会阻塞反向回包。 | 用独立任务发送有界队列中的拒绝。真实管道上 400 个拒绝都收到 error/end，在途 storage 成功，原会话 ID 可再次使用。[过载回归](../packages/dify-plugin-async/tests/test_connection.py) |
-| 输入 EOF 发生时先取消了插件，插件的 `finally` 还能新发 storage 调用，进程继续等待已经无法抵达的响应。 | 缩短反向超时会误伤正常慢请求。先关闭 session 的反向入口可以在源头阻止这次等待。 | 确认 EOF 后关闭反向入口、唤醒等待者，再取消插件。在对照探针中，旧版等满 0.75 秒，新版没有发起额外调用，约 14 毫秒内写完终止帧并退出。[关停回归](../packages/dify-plugin-async/tests/test_connection.py) |
-| 取消正在 `drain()` 的任务会放开写锁，字节还在管道缓冲中，后续任务又能写入。 | 常驻 writer 可以接收所有帧，每条消息都需要排队和确认。也可以只在管道出现背压时，把已提交写入的排空任务交给连接管理。 | 采用后者。慢读时完整交付，持续停读时按无进展窗口关闭，取消请求和取消 `Plugin.serve()` 均有实际管道回归。[输出回归](../packages/dify-plugin-async/tests/test_connection.py) |
-| 文件下载失败时，HTTP 异常字符串把签名 URL 带入了插件的 error 帧。重定向的 Location 和响应体也可能含有凭证。 | 在通用日志中猜测敏感参数名，或在文件 HTTP 边界生成可安全传递的错误。 | 文件层保留操作、异常类别及可用的状态码，只把这些信息带入协议。错误用例同时检查初始 URL、重定向和供应商内容。[文件与 HTTP 回归](../packages/dify-plugin-async/tests/test_http_policy.py) |
-| 模型流把配置中的字面换行当成普通字符，标为 SSE 的裸 JSON 与单个 data 前缀的多行 JSON 也会丢失内容。 | 按供应商或 Content-Type 选择不同解析器，或统一切分记录，再按记录内容解释事件。 | 同一 Content-Type 有多种已用格式，因此采用统一解码。支持配置分隔符、跨块换行、多个 data 字段与裸 DONE，提前截断仍失败。[协议回归](../packages/dify-plugin-async/tests/test_model_protocol.py) |
-| 有效响应的 `error: null` 被误判，非流响应和拼好的流式工具调用又能把无函数名或参数不完整的记录交给下游。 | 逐分片验证会拒绝合法的后续补全。也可以先拼好调用，在流式与非流式共用的出口验证。 | 统一检查模型错误值，再检查完整工具调用。合法文本、分片参数和缺少 ID 的有效函数得以交付，截断参数和孤立 ID 不会变成工具调用。[模型输出回归](../packages/dify-plugin-async/tests/test_model_protocol.py) |
-| 模型凭据探测把 HTTP 或网络异常类名直接写入协议，Dify 无法按凭据失败处理。 | 全局转换所有模型异常，或只在验证入口映射探测失败。 | 在验证入口产生 `CredentialsValidateFailedError`，保留普通模型调用的错误语义。真实 401、供应商错误对象和断线都得到该类型，错误消息不含密钥或端点。[凭据回归](../packages/dify-plugin-async/tests/test_model_protocol.py) |
-| schema 查询与推理各自找模型配置，推理遗漏声明的价格，自定义 OpenAI 兼容模型又可能返回空 schema。 | 在用量函数补读 YAML，或把声明与自定义模型的解析交给同一异步入口。 | 每个请求解析自己的模型 schema，查询、流和非流计价都使用该规则。同样的 7 个输入和 5 个输出，按声明计费为 0.0230000 CNY，未定价的预定义模型为 0 USD，自定义示例为 0.34 EUR。测试另检查舍入和跨请求隔离。[schema 与计价回归](../packages/dify-plugin-async/tests/test_model_schema.py) |
-| `NO_PROXY=.localhost` 在原 Requests 路径的根域名匹配错误，HTTPS 代理握手也遗漏了该来源的私有 CA。 | 预生成静态路由或让全局环境影响整个客户端，或在每次请求与重定向时按实际目标选择代理。 | HTTPX2 的公开 transport 按需建立连接池，对代理和目标分别设置信任。回环测试确认实际路由，两端由不同 CA 签发，缺少任一端对应的 CA 都会失败。[代理与 TLS 回归](../packages/dify-plugin-async/tests/test_http_policy.py) |
-| 旧实现把空 NETRC 当成未设置，忽略 `~`。按大小写敏感的字典合并认证头，实际请求可能发出两条 Authorization。 | 全局清理环境并由各调用点删除冲突头，或在准备请求时集中处理凭据来源、字段名与优先级。 | 共用入口按来源读取 NETRC、展开显式路径并按主机选凭据，合并头时统一字段名。真实服务核对了收到的值及条数。[认证回归](../packages/dify-plugin-async/tests/test_http_policy.py) |
-| daemon 在 `data.user_id` 传入调用者，旧异步实现创建 Session 时遗漏了它，网盘只能看到凭据。 | 逐个扩充浏览、下载参数，或在请求进入时将调用者绑定到 Session。 | 绑定到 `session.user_id`。相同凭据的两位用户各自看到自己的目录，示例允许下载自己的文件并拒绝访问另一位用户的目录。Go 验收也从正式包读到了传入用户的 bucket。[网盘回归](../packages/dify-plugin-async/tests/test_drive.py) |
-| 根目录的 `just test` 仅在没有参数时调用异步套件。显式选择异步文件又会由同步解释器导入同名 conftest，导致收集失败。 | 让使用者手工挑选入口，或由一个入口把选择器交给对应的解释器。 | 根命令支持全量、共用筛选条件及跨套件的文件和节点，分别使用各自环境。用 pytest 自身区分选项值与测试选择器。[测试入口](../scripts/run_tests.py) |
+| 混合示例在三个 daemon 的 `PreparePackage` 都返回非法清单。以前直接构造 local runtime，完全跳过了这一层。 | 单独加清单单测，或让真实安装器消费通过正式校验的归档。 | 拆成 Tool、模型、网盘三个包，每个包带本次构建的 wheel。测试依次执行打包、校验、从校验返回的字节解压安装、启动和业务请求，能够发现清单、依赖或运行时任一环节的失败。[daemon 验收](../tests/daemon/stdio_test.go) |
+| 只有一个 worker 时，旧实现在 400 个过载请求中只回了 64 组拒绝就以 `QueueFull` 退出，连带中断已接纳的 storage 请求。 | 增大控制队列只会推迟溢出。逐条在 reader 中同步发送拒绝又会阻塞反向回包。 | 用独立任务发送有界队列中的拒绝。真实管道上 400 个拒绝都收到 error/end，在途 storage 成功，原会话 ID 可再次使用。[过载回归](../tests/test_connection.py) |
+| 输入 EOF 发生时先取消了插件，插件的 `finally` 还能新发 storage 调用，进程继续等待已经无法抵达的响应。 | 缩短反向超时会误伤正常慢请求。先关闭 session 的反向入口可以在源头阻止这次等待。 | 确认 EOF 后关闭反向入口、唤醒等待者，再取消插件。在对照探针中，旧版等满 0.75 秒，新版没有发起额外调用，约 14 毫秒内写完终止帧并退出。[关停回归](../tests/test_connection.py) |
+| 取消正在 `drain()` 的任务会放开写锁，字节还在管道缓冲中，后续任务又能写入。 | 常驻 writer 可以接收所有帧，每条消息都需要排队和确认。也可以只在管道出现背压时，把已提交写入的排空任务交给连接管理。 | 采用后者。慢读时完整交付，持续停读时按无进展窗口关闭，取消请求和取消 `Plugin.serve()` 均有实际管道回归。[输出回归](../tests/test_connection.py) |
+| 文件下载失败时，HTTP 异常字符串把签名 URL 带入了插件的 error 帧。重定向的 Location 和响应体也可能含有凭证。 | 在通用日志中猜测敏感参数名，或在文件 HTTP 边界生成可安全传递的错误。 | 文件层保留操作、异常类别及可用的状态码，只把这些信息带入协议。错误用例同时检查初始 URL、重定向和供应商内容。[文件与 HTTP 回归](../tests/test_http_policy.py) |
+| 模型流把配置中的字面换行当成普通字符，标为 SSE 的裸 JSON 与单个 data 前缀的多行 JSON 也会丢失内容。 | 按供应商或 Content-Type 选择不同解析器，或统一切分记录，再按记录内容解释事件。 | 同一 Content-Type 有多种已用格式，因此采用统一解码。支持配置分隔符、跨块换行、多个 data 字段与裸 DONE，提前截断仍失败。[协议回归](../tests/test_model_protocol.py) |
+| 有效响应的 `error: null` 被误判，非流响应和拼好的流式工具调用又能把无函数名或参数不完整的记录交给下游。 | 逐分片验证会拒绝合法的后续补全。也可以先拼好调用，在流式与非流式共用的出口验证。 | 统一检查模型错误值，再检查完整工具调用。合法文本、分片参数和缺少 ID 的有效函数得以交付，截断参数和孤立 ID 不会变成工具调用。[模型输出回归](../tests/test_model_protocol.py) |
+| 模型凭据探测把 HTTP 或网络异常类名直接写入协议，Dify 无法按凭据失败处理。 | 全局转换所有模型异常，或只在验证入口映射探测失败。 | 在验证入口产生 `CredentialsValidateFailedError`，保留普通模型调用的错误语义。真实 401、供应商错误对象和断线都得到该类型，错误消息不含密钥或端点。[凭据回归](../tests/test_model_protocol.py) |
+| schema 查询与推理各自找模型配置，推理遗漏声明的价格，自定义 OpenAI 兼容模型又可能返回空 schema。 | 在用量函数补读 YAML，或把声明与自定义模型的解析交给同一异步入口。 | 每个请求解析自己的模型 schema，查询、流和非流计价都使用该规则。同样的 7 个输入和 5 个输出，按声明计费为 0.0230000 CNY，未定价的预定义模型为 0 USD，自定义示例为 0.34 EUR。测试另检查舍入和跨请求隔离。[schema 与计价回归](../tests/test_model_schema.py) |
+| `NO_PROXY=.localhost` 在原 Requests 路径的根域名匹配错误，HTTPS 代理握手也遗漏了该来源的私有 CA。 | 预生成静态路由或让全局环境影响整个客户端，或在每次请求与重定向时按实际目标选择代理。 | HTTPX2 的公开 transport 按需建立连接池，对代理和目标分别设置信任。回环测试确认实际路由，两端由不同 CA 签发，缺少任一端对应的 CA 都会失败。[代理与 TLS 回归](../tests/test_http_policy.py) |
+| 旧实现把空 NETRC 当成未设置，忽略 `~`。按大小写敏感的字典合并认证头，实际请求可能发出两条 Authorization。 | 全局清理环境并由各调用点删除冲突头，或在准备请求时集中处理凭据来源、字段名与优先级。 | 共用入口按来源读取 NETRC、展开显式路径并按主机选凭据，合并头时统一字段名。真实服务核对了收到的值及条数。[认证回归](../tests/test_http_policy.py) |
+| daemon 在 `data.user_id` 传入调用者，旧异步实现创建 Session 时遗漏了它，网盘只能看到凭据。 | 逐个扩充浏览、下载参数，或在请求进入时将调用者绑定到 Session。 | 绑定到 `session.user_id`。相同凭据的两位用户各自看到自己的目录，示例允许下载自己的文件并拒绝访问另一位用户的目录。Go 验收也从正式包读到了传入用户的 bucket。[网盘回归](../tests/test_drive.py) |
+| 根目录的 `just test` 仅在没有参数时调用异步套件。显式选择异步文件又会由同步解释器导入同名 conftest，导致收集失败。 | 让使用者手工挑选入口，或由一个入口把选择器交给对应的解释器。 | 根命令支持全量、共用筛选条件及跨套件的文件和节点，分别使用各自环境。用 pytest 自身区分选项值与测试选择器。原双项目测试入口 `scripts/run_tests.py` 已随项目合并移除。 |
 
 daemon 0.6.10、0.6.14、0.6.15 均通过三类插件的默认与镜像安装，共 18 组。
 每组都检查插件实际导入的 SDK 来自解压目录内的 wheel。
@@ -702,12 +715,12 @@ Tool 完成并发反向调用和会话复用，模型返回 daemon 可解码的 
 额外请求头中出现多种大小写的 Authorization 时，显式 `api_key` 始终生成唯一的 Bearer 头，匹配当前主机的 NETRC 条目仍可接管认证。[Requests 认证规则](https://requests.readthedocs.io/en/latest/user/authentication/#netrc-authentication)
 模型和上传的 136 组代理路由选择与 Requests 2.34.2 一致。
 File 下载采用 HTTPX2 对显式 NO_PROXY CIDR 的解释，目的地址在网段内即直连。
-在相同回环条件下，HTTPX 0.28.1 曾将请求送往代理。[路由、双层 TLS 与签名文件回归](../packages/dify-plugin-async/tests/test_http_policy.py)
+在相同回环条件下，HTTPX 0.28.1 曾将请求送往代理。[路由、双层 TLS 与签名文件回归](../tests/test_http_policy.py)
 
 写入管道后取消等待不会撤回已提交的字节，因此由连接持有排空任务。
 真实停读管道上连续取消五次 128 KiB 写入，修复前 asyncio 缓冲由 65,549 增至 589,889 字节，修复后保持 65,549 字节，恢复读取后帧顺序正确。[Python 3.12 Streams](https://docs.python.org/3.12/library/asyncio-stream.html#asyncio.StreamWriter.drain)
 SSE 的换行和多个 data 字段按协议解释，另外保留已发布模型插件实际使用的裸 JSON 和单个 data 前缀的多行 JSON。[WHATWG 事件流规范](https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream)
-27 项模型协议用例中，修复前失败 21 项，修复后全部通过。[流与凭据校验用例](../packages/dify-plugin-async/tests/test_model_protocol.py)
+27 项模型协议用例中，修复前失败 21 项，修复后全部通过。[流与凭据校验用例](../tests/test_model_protocol.py)
 自定义 schema 支持异步查询，官方 Replicate 插件的参数规则需要从远端读取模型版本。[Replicate 模型实现](https://github.com/langgenius/dify-official-plugins/blob/e85e8206f016aaf62bd7aeab0961915fc92f4326/models/replicate/models/llm/llm.py#L142-L172)
 
 CPython 3.12.13 和 3.13.15 分别通过根目录 1,833 项测试和独立包 61 项测试。
@@ -720,7 +733,7 @@ CPython 3.12.13 和 3.13.15 分别通过根目录 1,833 项测试和独立包 61
 just check
 just test -q
 just test --collect-only -q
-just test -q packages/dify-plugin-async/tests/test_connection.py
+just test -q tests/test_connection.py
 just build-async
 just test-async-daemon /path/to/dify-plugin-daemon
 ```
@@ -730,23 +743,23 @@ just test-async-daemon /path/to/dify-plugin-daemon
 以 PyPI 的 `dify-plugin==0.11.1` 为对照，给隔离的两个 SDK 进程发送相同请求，同时核对 daemon 和 Dify 调用方实际取得的数据。
 保留有业务意义的顺序、空字符串、空数组、显式 null、缺失字段、异常类型和终止事件。
 随机 ID 检查格式及跨帧的引用关系，运行时长和堆栈行号按各自进程的实测值记录。
-安装和执行使用本机独立测试项目，供应商 HTTP 由可控服务响应，Dify API、Celery worker、daemon、PostgreSQL、Redis、插件子进程和文件存储均实际运行。[部署与复跑说明](../packages/dify-plugin-async/tests/dify/README.md)
+安装和执行使用本机独立测试项目，供应商 HTTP 由可控服务响应，Dify API、Celery worker、daemon、PostgreSQL、Redis、插件子进程和文件存储均实际运行。[部署与复跑说明](../tests/dify/README.md)
 
 | 核对位置 | 实际输入与结果 |
 | --- | --- |
-| 冷安装 | 同一份 Tool、模型、网盘归档分别走默认 frozen 和镜像 requirements 安装。0.6.10、0.6.14 和 0.6.15 的官方 Linux/amd64 镜像共 18/18，均使用镜像内 Python 3.12.3。宿主 Python 3.12.13 使用三个镜像原配 uv（0.12.2、0.13.6、0.13.7）和实际出网代理再通过 18/18。每个独立环境均比对安装后的 SDK 文件字节、就绪与业务帧；宿主不带已有代理时，0.6.15 曾在下载依赖阶段两次触及 120 秒无进展超时。[安装与镜像摘要](../packages/dify-plugin-async/tests/daemon/README.md) |
-| 启动声明和顺序 | 对同一 SearXNG、LongCat、Google Drive 官方 manifest，发布版和异步版的第一帧逐字节一致。两个 Tool provider 和一个模型共存时，两版都先发 manifest，再按 Tool、Tool、Model 的顺序逐条发注册日志，然后发 heartbeat。归一化日志时间戳后，整段 1,403 字节相同；纯 Drive 在声明后直接发 heartbeat。[启动基准](../packages/dify-plugin-async/tests/test_tool_outputs.py) |
-| Tool 正向及反向 | 以 0.11.1 子进程产生的 31 帧核对文本、JSON、链接、变量、日志、检索结果、blob 与终止。31 组反向调用对照中，30 组输出相同，一组损坏的工具调用保留错误类型和缺失字段，新版诊断省略输入原文。在同一会话先发送错误，再送已结束调用的迟到回复，后续存储请求仍只收到自己的结果。[正向测试](../packages/dify-plugin-async/tests/test_tool_outputs.py) · [反向测试](../packages/dify-plugin-async/tests/test_reverse_contract.py) |
-| Tool 元数据和凭据 | 同一份官方 SearXNG 0.0.12 插件分别运行签名原包（SDK 0.9.0）、0.11.1 与异步版。三个已安装 provider 的完整声明相同。各自执行 9 个分发用例和 3 个使用已存凭据的 inner API 用例，核对有结果、空结果、已有查询串及供应商拒绝。0.11.1 及候选在失败时均提供类型和 traceback。动态参数另外经过真实 daemon 与产品管理器解析，保留翻译、选项、默认值及详细凭据结果。[官方样本及步骤](../packages/dify-plugin-async/tests/dify/searxng.md) |
-| Tool 入参 | 用 Dify 生成的单个 Tool selector、同类数组、文件与任意 JSON 容器逐帧比较。只在标记和容器类型符合公开合同的位置构造对象。所选工具可直接传给反向 LLM，保留选项、必填项和日期范围的结构，坏参数保留失败与结束顺序。[入参回归](../packages/dify-plugin-async/tests/test_tool_actions.py) |
-| 正向模型 | 同一份 LongCat 源码分别用其原始 0.10.2 锁、0.11.1 和异步版运行。核对声明、凭据校验、完整流与非流 JSON、索引、finish reason 和模板翻译。对 401、429、503、两种解析错误、供应商错误体、提前 EOF 和断线共 9 种情况核对 Dify 实际异常。连接断线均为 `InvokeServerUnavailableError`，其诊断文本来自各自 HTTP 库。[产品测试](../packages/dify-plugin-async/tests/dify/longcat.py) |
-| 新旧混跑和持久化 | 0.11.1 Tool → 异步 Tool、异步 Tool → 0.11.1 Tool 均经过 Dify 再分发。异步侧通过公开的 `Session.invoke("tool", ...)` 调用。另从异步 Tool 反向调用已安装的 LongCat，流与非流均返回 `hello world`，计费为输入 1,111、输出 222 token、USD 0.0005997。存储验证跨租户隔离、同一外部用户的 EndUser 映射和错误后复用。[产品调用](../packages/dify-plugin-async/tests/dify/tool.py) |
-| 升级与回退 | 同一 author/name 从同步插件 0.1.0 升到异步插件 0.2.0，再用原归档回退到 0.1.0。实际进程报告对应 SDK，两次切换后均能读到原存储，回退还能读到异步版写入的键。凭据 ID 和插件读到的凭据摘要相同。最终一轮在管理 API 报告回退完成后出现 11 次暂时错误，17.121 秒后首次成功读取；此前两轮分别为 13.080 和 32.250 秒。写操作各执行一次。[复跑与就绪观测](../packages/dify-plugin-async/tests/dify/upgrade.md) |
-| 旧版官方包 | 另在独立工作区安装智谱 0.0.37 的 Marketplace 签名原包，实际进程加载 SDK 0.11.0。经产品模型客户端查到上下文大小 204,800，中英文三组输入返回 6、11、16 个 token，空凭据返回 `CredentialsValidateFailedError`。这些检查可离线运行。[样本摘要和复跑](../packages/dify-plugin-async/tests/dify/zhipuai.md) |
-| 公开 Workflow API | 分别发布读取与写入工作流，用相同输入对两版执行阻塞和 SSE 模式下的缺键、写入和读回，共 12 次。逐项比较中间 text_chunk、选择器、节点输入输出、错误和最终结果。SSE 缺键为 6 个事件、写入 9 个、读取 10 个，其中读取的最后一个文本片段为空。按 run ID 查公开详情和 PostgreSQL，可核对全部 12 条终态。[公开工作流测试](../packages/dify-plugin-async/tests/dify/workflow.py) |
-| 停止和并发 | 正常、主动 stop、客户端自行断开三条产品路径每版分别观察到 14、6、5 个公开事件。主动 stop 返回 200，落库为 stopped；只断开 SSE 时保持 running，放行尾片后变为 succeeded。供应商静默 1 秒期间两版 TCP 连接都仍在，另一个请求可用。并发负载每版运行 768 个短请求和 1 个长请求，最多 32 个会话交错，各得 3,845 个 stream、769 个 end、0 个 error。设置 MAX_REQUEST_TIMEOUT=1 的 stdio 长流仍在约 2 秒时交付尾片，结束时两版 FD 数均回到基线。[停止与负载复跑](../packages/dify-plugin-async/tests/dify/stop/README.md) |
-| 网盘 Pipeline | 在 1.17.1/.10、1.18.0/.10、1.19.0/.14、1.20.0/.15 上分别实际运行草稿和已发布 Pipeline，共 64 个公开 HTTP 用例及 16 个单独给消费者传入有效凭据的对照。核对网盘节点、PostgreSQL 的 ToolFile，以及签名 GET 的文件字节。原样签名 Google Drive 0.1.19 使用 SDK 0.11.1，云端元数据和文件由本地 Google 接口返回。[各版本的输入、结果和复现步骤](../packages/dify-plugin-async/tests/dify/drive.md) |
-| TLS 资源回收 | 使用真实 CA、直接 HTTPS 和经 HTTPS 代理的 CONNECT，24 对发布版 HTTP 合同相符。锁定的 HTTPX2/HTTPCore2 2.16.2 在全部 29 个检查中通过 20 个、失败 9 个。直连握手取消后对端可收不到 EOF，CONNECT 握手失败或取消后，同一个单连接池的下一请求可出现 PoolTimeout。上传中与读取响应时取消的 12 项均通过。[严格验收](../packages/dify-plugin-async/tests/acceptance/tls_release.py) |
+| 冷安装 | 同一份 Tool、模型、网盘归档分别走默认 frozen 和镜像 requirements 安装。0.6.10、0.6.14 和 0.6.15 的官方 Linux/amd64 镜像共 18/18，均使用镜像内 Python 3.12.3。宿主 Python 3.12.13 使用三个镜像原配 uv（0.12.2、0.13.6、0.13.7）和实际出网代理再通过 18/18。每个独立环境均比对安装后的 SDK 文件字节、就绪与业务帧；宿主不带已有代理时，0.6.15 曾在下载依赖阶段两次触及 120 秒无进展超时。[安装与镜像摘要](../tests/daemon/README.md) |
+| 启动声明和顺序 | 对同一 SearXNG、LongCat、Google Drive 官方 manifest，发布版和异步版的第一帧逐字节一致。两个 Tool provider 和一个模型共存时，两版都先发 manifest，再按 Tool、Tool、Model 的顺序逐条发注册日志，然后发 heartbeat。归一化日志时间戳后，整段 1,403 字节相同；纯 Drive 在声明后直接发 heartbeat。[启动基准](../tests/test_tool_outputs.py) |
+| Tool 正向及反向 | 以 0.11.1 子进程产生的 31 帧核对文本、JSON、链接、变量、日志、检索结果、blob 与终止。31 组反向调用对照中，30 组输出相同，一组损坏的工具调用保留错误类型和缺失字段，新版诊断省略输入原文。在同一会话先发送错误，再送已结束调用的迟到回复，后续存储请求仍只收到自己的结果。[正向测试](../tests/test_tool_outputs.py) · [反向测试](../tests/test_reverse_contract.py) |
+| Tool 元数据和凭据 | 同一份官方 SearXNG 0.0.12 插件分别运行签名原包（SDK 0.9.0）、0.11.1 与异步版。三个已安装 provider 的完整声明相同。各自执行 9 个分发用例和 3 个使用已存凭据的 inner API 用例，核对有结果、空结果、已有查询串及供应商拒绝。0.11.1 及候选在失败时均提供类型和 traceback。动态参数另外经过真实 daemon 与产品管理器解析，保留翻译、选项、默认值及详细凭据结果。[官方样本及步骤](../tests/dify/searxng.md) |
+| Tool 入参 | 用 Dify 生成的单个 Tool selector、同类数组、文件与任意 JSON 容器逐帧比较。只在标记和容器类型符合公开合同的位置构造对象。所选工具可直接传给反向 LLM，保留选项、必填项和日期范围的结构，坏参数保留失败与结束顺序。[入参回归](../tests/test_tool_actions.py) |
+| 正向模型 | 同一份 LongCat 源码分别用其原始 0.10.2 锁、0.11.1 和异步版运行。核对声明、凭据校验、完整流与非流 JSON、索引、finish reason 和模板翻译。对 401、429、503、两种解析错误、供应商错误体、提前 EOF 和断线共 9 种情况核对 Dify 实际异常。连接断线均为 `InvokeServerUnavailableError`，其诊断文本来自各自 HTTP 库。[产品测试](../tests/dify/longcat.py) |
+| 新旧混跑和持久化 | 0.11.1 Tool → 异步 Tool、异步 Tool → 0.11.1 Tool 均经过 Dify 再分发。异步侧通过公开的 `Session.invoke("tool", ...)` 调用。另从异步 Tool 反向调用已安装的 LongCat，流与非流均返回 `hello world`，计费为输入 1,111、输出 222 token、USD 0.0005997。存储验证跨租户隔离、同一外部用户的 EndUser 映射和错误后复用。[产品调用](../tests/dify/tool.py) |
+| 升级与回退 | 同一 author/name 从同步插件 0.1.0 升到异步插件 0.2.0，再用原归档回退到 0.1.0。实际进程报告对应 SDK，两次切换后均能读到原存储，回退还能读到异步版写入的键。凭据 ID 和插件读到的凭据摘要相同。最终一轮在管理 API 报告回退完成后出现 11 次暂时错误，17.121 秒后首次成功读取；此前两轮分别为 13.080 和 32.250 秒。写操作各执行一次。[复跑与就绪观测](../tests/dify/upgrade.md) |
+| 旧版官方包 | 另在独立工作区安装智谱 0.0.37 的 Marketplace 签名原包，实际进程加载 SDK 0.11.0。经产品模型客户端查到上下文大小 204,800，中英文三组输入返回 6、11、16 个 token，空凭据返回 `CredentialsValidateFailedError`。这些检查可离线运行。[样本摘要和复跑](../tests/dify/zhipuai.md) |
+| 公开 Workflow API | 分别发布读取与写入工作流，用相同输入对两版执行阻塞和 SSE 模式下的缺键、写入和读回，共 12 次。逐项比较中间 text_chunk、选择器、节点输入输出、错误和最终结果。SSE 缺键为 6 个事件、写入 9 个、读取 10 个，其中读取的最后一个文本片段为空。按 run ID 查公开详情和 PostgreSQL，可核对全部 12 条终态。[公开工作流测试](../tests/dify/workflow.py) |
+| 停止和并发 | 正常、主动 stop、客户端自行断开三条产品路径每版分别观察到 14、6、5 个公开事件。主动 stop 返回 200，落库为 stopped；只断开 SSE 时保持 running，放行尾片后变为 succeeded。供应商静默 1 秒期间两版 TCP 连接都仍在，另一个请求可用。并发负载每版运行 768 个短请求和 1 个长请求，最多 32 个会话交错，各得 3,845 个 stream、769 个 end、0 个 error。设置 MAX_REQUEST_TIMEOUT=1 的 stdio 长流仍在约 2 秒时交付尾片，结束时两版 FD 数均回到基线。[停止与负载复跑](../tests/dify/stop/README.md) |
+| 网盘 Pipeline | 在 1.17.1/.10、1.18.0/.10、1.19.0/.14、1.20.0/.15 上分别实际运行草稿和已发布 Pipeline，共 64 个公开 HTTP 用例及 16 个单独给消费者传入有效凭据的对照。核对网盘节点、PostgreSQL 的 ToolFile，以及签名 GET 的文件字节。原样签名 Google Drive 0.1.19 使用 SDK 0.11.1，云端元数据和文件由本地 Google 接口返回。[各版本的输入、结果和复现步骤](../tests/dify/drive.md) |
+| TLS 资源回收 | 使用真实 CA、直接 HTTPS 和经 HTTPS 代理的 CONNECT，24 对发布版 HTTP 合同相符。锁定的 HTTPX2/HTTPCore2 2.16.2 在全部 29 个检查中通过 20 个、失败 9 个。直连握手取消后对端可收不到 EOF，CONNECT 握手失败或取消后，同一个单连接池的下一请求可出现 PoolTimeout。上传中与读取响应时取消的 12 项均通过。[严格验收](../tests/acceptance/tls_release.py) |
 
 选用显式的协议模型后，翻译键、Tool 选择器、模型结果和启动声明由各自的生成或解析入口统一处理。
 模型查找同时使用 provider 和 model_type。仅声明 LLM 的插件收到 embedding 的 schema 或凭据请求时，0.11.1 返回 `KeyError → end`；早期候选却返回 LLM 的声明或验证成功。以已声明的类型查找模型后，正常 LLM 调用及未声明类型的失败各自保留。
@@ -762,7 +775,7 @@ stdio 已实现 Tool 的全部 3 个动作、Model 的 5 个动作和在线网�
 其余 27 个包括 Model 11 个、网站及在线文档 Datasource 3 个、OAuth 4 个、Trigger 6 个，以及 Agent、Endpoint 和 DynamicParameter 各 1 个。
 已逐个向同一进程发送这 27 个 action，每次均为错误后跟一个 end，随后正常 Tool 调用成功。
 动态参数查询与动态下拉选项是两个独立动作，后者和具名的反向 `session.tool` 接口仍在待迁移清单中。
-发布版的 TCP 握手、声明与工具响应、serverless 的 HTTP 健康和流式调用均实际成功；候选设置 remote 或 serverless 会在启动时退出。[传输及镜像验收](../packages/dify-plugin-async/tests/daemon/README.md)
+发布版的 TCP 握手、声明与工具响应、serverless 的 HTTP 健康和流式调用均实际成功；候选设置 remote 或 serverless 会在启动时退出。[传输及镜像验收](../tests/daemon/README.md)
 
 四套网盘组合使用对应 Dify 标签的 API、worker 和原配 daemon；1.20.0 另有固定官方镜像的整套 Dify 部署。
 网盘在 1.17.1 实际使用 provider 的默认凭据。异步版默认发送单帧时，3 MiB 多 1 字节的文件可完整下载；启用分块后，旧产品对 7 MiB 报节点成功却没有文件。
@@ -776,7 +789,7 @@ CPython 3.12.13 与 3.13.15 各通过 1,833 项同步套件测试；为 `DIFY_TE
 最终 wheel 的 SHA-256 为 `4ae8df5cd6a7fdeb47ee0fd03616fdf1499147c046fe9d612dec2981561fbdef`。
 Tool、Model 和 Drive 三份归档内嵌相同的 wheel，构建出的 wheel 与源码目录中的 21 个文件逐字节对应。
 可安装的 Pydantic 下限从 2.10 调整为 2.11：2.10.0 会把实际协议中的 `en_US` 等字段写成 `en_us`，2.11.0 与锁定的 2.14.4 输出一致。[Pydantic 别名序列化](https://docs.pydantic.dev/2.11/api/config/#pydantic.config.ConfigDict.serialize_by_alias)
-严格 TLS 检查单独执行 `just test -q packages/dify-plugin-async/tests/acceptance/tls_release.py`，11 月冻结包返回 1；异步发行流程需要以这条命令返回 0 作为发布条件。
+严格 TLS 检查单独执行 `just test -q tests/acceptance/tls_release.py`，11 月冻结包返回 1；异步发行流程需要以这条命令返回 0 作为发布条件。
 两个上游修复单独套用时分别通过 24/29 和 25/29，同时套用才达到 29/29；此对照使用临时依赖副本，候选和锁文件采用已发布依赖。
 
 ### 11.7 2026-12-02 的依赖升级与协议复查
@@ -786,13 +799,13 @@ Tool、Model 和 Drive 三份归档内嵌相同的 wheel，构建出的 wheel �
 
 | 边界 | 现场与本轮处理 |
 | --- | --- |
-| Tool 与注册 | 0.11.1 和候选产生的 37 个标准化帧一致。直接构造的 blob 会正确分块，daemon 0.6.16 将 8,193 字节还原为原文件；未知类型返回错误和结束帧。无凭据校验的 provider 可以启动，只有显式请求校验才报错。声明模块可重导出唯一具体实现。官方仓库快照中 155 份 Tool manifest 的解析和 JSON 字段顺序一致。[协议样本](../packages/dify-plugin-async/tests/tool_outputs.jsonl) · [官方插件快照](https://github.com/langgenius/dify-official-plugins/tree/34b830a9) |
-| 模型响应与计费 | 用实际发出的工具定义估算缺失的用量。供应商未收到工具时，流式和非流式的提示计数都从 24 回到发布版的 8。空 completion 恢复为 0 个输入 token。旧式函数结果保留供应商给出的 ID 并按该模式计费。聊天提示中带音频或文档仍能发出支持的内容，供应商返回与请求模式不符的结果时正确报错。[模型测试](../packages/dify-plugin-async/tests/test_model_protocol.py) |
-| 模型产品验证 | Dify 1.20.0、显式配置的 daemon 0.6.16、三个租户实际安装 LongCat 1.0.2，分别使用原插件锁 0.10.2、发布版 0.11.1 和本轮 wheel。五个动作、11 组计数和 10 类供应商错误通过。混合提示的流式与非流式结果均为 24 个输入、2 个输出 token，价格 USD 0.0000096。另用两个实际安装的模型包对照五个 LongCat 固定配置不能触发的样例，覆盖禁用工具、空 completion 和旧函数模式。[产品用例](../packages/dify-plugin-async/tests/dify/longcat.py) |
-| HTTP 与网盘 | 签名上传经 307 保留 POST 内容，经 303 到回执页时清除 multipart 类型，供应商由 415 恢复为 201。恢复空小写 `no_proxy` 对大写配置的回退，以及缺少用户主目录时的 NETRC 查找行为。已启用分块的小文件因自定义帧上限无法发送时，错误显示实际编码大小和上限。[HTTP 测试](../packages/dify-plugin-async/tests/test_http_policy.py) · [网盘测试](../packages/dify-plugin-async/tests/test_drive.py) |
-| 会话与资源释放 | 工具返回或抛错后先关闭反向入口，再发送终止帧。管道断开时释放尚未开始执行的请求。并发超过 8 项时，等待者与工作线程持有信号量直到工作结束，关闭的事件循环可被回收。[连接测试](../packages/dify-plugin-async/tests/test_connection.py) · [生命周期测试](../packages/dify-plugin-async/tests/test_lifecycle.py) |
+| Tool 与注册 | 0.11.1 和候选产生的 37 个标准化帧一致。直接构造的 blob 会正确分块，daemon 0.6.16 将 8,193 字节还原为原文件；未知类型返回错误和结束帧。无凭据校验的 provider 可以启动，只有显式请求校验才报错。声明模块可重导出唯一具体实现。官方仓库快照中 155 份 Tool manifest 的解析和 JSON 字段顺序一致。[协议样本](../tests/tool_outputs.jsonl) · [官方插件快照](https://github.com/langgenius/dify-official-plugins/tree/34b830a9) |
+| 模型响应与计费 | 用实际发出的工具定义估算缺失的用量。供应商未收到工具时，流式和非流式的提示计数都从 24 回到发布版的 8。空 completion 恢复为 0 个输入 token。旧式函数结果保留供应商给出的 ID 并按该模式计费。聊天提示中带音频或文档仍能发出支持的内容，供应商返回与请求模式不符的结果时正确报错。[模型测试](../tests/test_model_protocol.py) |
+| 模型产品验证 | Dify 1.20.0、显式配置的 daemon 0.6.16、三个租户实际安装 LongCat 1.0.2，分别使用原插件锁 0.10.2、发布版 0.11.1 和本轮 wheel。五个动作、11 组计数和 10 类供应商错误通过。混合提示的流式与非流式结果均为 24 个输入、2 个输出 token，价格 USD 0.0000096。另用两个实际安装的模型包对照五个 LongCat 固定配置不能触发的样例，覆盖禁用工具、空 completion 和旧函数模式。[产品用例](../tests/dify/longcat.py) |
+| HTTP 与网盘 | 签名上传经 307 保留 POST 内容，经 303 到回执页时清除 multipart 类型，供应商由 415 恢复为 201。恢复空小写 `no_proxy` 对大写配置的回退，以及缺少用户主目录时的 NETRC 查找行为。已启用分块的小文件因自定义帧上限无法发送时，错误显示实际编码大小和上限。[HTTP 测试](../tests/test_http_policy.py) · [网盘测试](../tests/test_drive.py) |
+| 会话与资源释放 | 工具返回或抛错后先关闭反向入口，再发送终止帧。管道断开时释放尚未开始执行的请求。并发超过 8 项时，等待者与工作线程持有信号量直到工作结束，关闭的事件循环可被回收。[连接测试](../tests/test_connection.py) · [生命周期测试](../tests/test_lifecycle.py) |
 | daemon 与旧产品 | 最新 daemon 0.6.16 在宿主运行其真实安装器与 stdio，Tool、模型和网盘的默认及镜像安装路径通过 6/6。Dify 1.20.0 的原配仍是 0.6.15。丢失凭据 ID 与无法还原网盘分块的两项产品修复都从 1.20.0 起发布，旧版没有回移。升级插件依赖无法改变旧 Pipeline。[0.6.16 发行记录](https://github.com/langgenius/dify-plugin-daemon/releases/tag/0.6.16) · [原配 Compose](https://github.com/langgenius/dify/blob/1.20.0/docker/docker-compose.yaml) · [凭据修复](https://github.com/langgenius/dify/pull/46114) · [分块修复](https://github.com/langgenius/dify/pull/46126) |
-| 同 ID 升级与回退 | 在 Dify 1.20.0 和 0.6.16 官方 amd64 镜像上，实际运行的 SDK 依次为 0.11.1、候选、原包 0.11.1。凭据和两版互写的存储均保留。管理任务完成后，初装、升级与回退分别在 0.045、0.008、7.035 秒后首次读到正确身份；回退期间一次只读调用失败。以上是本次观测值，恢复业务以成功调用判断。[回退用例](../packages/dify-plugin-async/tests/dify/upgrade.py) |
+| 同 ID 升级与回退 | 在 Dify 1.20.0 和 0.6.16 官方 amd64 镜像上，实际运行的 SDK 依次为 0.11.1、候选、原包 0.11.1。凭据和两版互写的存储均保留。管理任务完成后，初装、升级与回退分别在 0.045、0.008、7.035 秒后首次读到正确身份；回退期间一次只读调用失败。以上是本次观测值，恢复业务以成功调用判断。[回退用例](../tests/dify/upgrade.py) |
 
 PyPI 中 AnyIO 4.16.0、Pydantic 2.14.4、pydantic-settings 2.16.3、tiktoken 0.14.0、PyYAML 6.0.4 和 certifi 2026.11.20 均与异步锁一致。
 当日另查到 packaging 26.4；与 12 月 2 日锁定的 26.3 对比，二者对正常版本、alpha 版本和历史的 `0.3.7-fix1` 给出相同解析结果。[packaging 发行记录](https://packaging.pypa.io/en/stable/changelog.html)
@@ -805,7 +818,7 @@ CPython 3.12.13 与 3.13.15 各通过 1,833 个同步测试和 119 个带发布�
 ### 11.8 2026-12-03 的依赖下限与安装验证
 
 当日较早构建的候选有 8 项运行依赖、4 项开发依赖及单独的构建后端，下限取当时 PyPI 可安装的最新正式版。
-HTTPX2 的下限为 2.17.0，该版本在 Linux 上精确依赖 HTTPCore2 2.17.0。锁内的 35 个第三方包均已与 PyPI 逐项核对。[项目声明](../packages/dify-plugin-async/pyproject.toml) · [依赖锁](../packages/dify-plugin-async/uv.lock) · [HTTPX2 发行元数据](https://pypi.org/pypi/httpx2/2.17.0/json)
+HTTPX2 的下限为 2.17.0，该版本在 Linux 上精确依赖 HTTPCore2 2.17.0。锁内的 35 个第三方包均已与 PyPI 逐项核对。[项目声明](../pyproject.toml) · [依赖锁](../uv.lock) · [HTTPX2 发行元数据](https://pypi.org/pypi/httpx2/2.17.0/json)
 已核对 wheel 的全部 `Requires-Dist` 和源码包中的 `pyproject.toml`。在全新环境安装 wheel 后，`uv pip check` 通过；显式要求 HTTPX2 2.16.2 时，解析器正确拒绝安装。
 从源码包通过 PEP 517 重建得到相同的 wheel，SHA-256 为 `729fdc80558395aaa30a4588dd8105f8f0409a97d47561f8719f703456578d5f`。
 Python 3.12 的同步套件通过 1,833 项和 8 个子测试。Python 3.12 和 3.13 的异步套件各通过 119 项，daemon 0.6.16 的三类插件在默认与镜像安装路径通过 6/6。
@@ -824,7 +837,7 @@ Dify 1.20.0 的模型客户端经 daemon 0.6.16 调用三套已安装的 LongCat
 对照程序从已安装的 PyPI `dify-plugin==0.11.1` 中读取实际注册的路由，并在两个独立的 Python 进程中运行插件。
 两版使用相同的 YAML、请求和业务输入。
 每个动作均检查成功响应的所有字段与帧顺序，并单独发送缺少必填字段的请求，核对错误类型、缺失字段及唯一的结束帧。
-可以从仓库根目录运行 `just test-async-forward <发布版解释器> <候选 wheel>` 重做对照。[逐帧对照](../packages/dify-plugin-async/tests/acceptance/forward_actions.py)
+可以从仓库根目录运行 `just test-async-forward <发布版解释器> <候选 wheel>` 重做对照。[逐帧对照](../tests/acceptance/forward_actions.py)
 
 | 正向动作 | 数量 | 已核实的行为 |
 | --- | ---: | --- |
@@ -837,7 +850,7 @@ Dify 1.20.0 的模型客户端经 daemon 0.6.16 调用三套已安装的 LongCat
 
 daemon 会校验清单中的插件类别，实装检查使用官方 0.6.16 CLI 分别打包为 8 个插件。
 四个官方 Linux/amd64 镜像使用字节相同的八个归档，各自校验清单、创建环境、安装和启动插件。
-Go 测试对端在每个版本的本地运行时先送缺参请求，再送合法请求，分别核对错误、成功数据和结束帧。[打包用例](../packages/dify-plugin-async/tests/acceptance/forward_packages.py) · [daemon 对照](../packages/dify-plugin-async/tests/daemon/forward_test.go)
+Go 测试对端在每个版本的本地运行时先送缺参请求，再送合法请求，分别核对错误、成功数据和结束帧。[打包用例](../tests/acceptance/forward_packages.py) · [daemon 对照](../tests/daemon/forward_test.go)
 
 | daemon | 镜像 Python / uv | 插件安装 | stdio 正常 / 缺参 | 管理 API 能发起的动作 |
 | --- | --- | ---: | ---: | ---: |
@@ -857,7 +870,7 @@ Dify 1.17.1 和 1.18.0 原配的 daemon 0.6.10 允许通过管理 API 生成授�
 公开的模型接口接受正式版的异步 `_invoke`、`_invoke_multimodal` 和轮询 hook。
 插件可通过类型化的消息和 schema 读取角色、定价和参数规则。
 独立复核读取了官方插件快照 `008c7891` 中 74 个模型提供方的 2,006 条模型声明，两套 SDK 的序列化结果和顺序逐项相同。
-具名反向调用 `session.tool` 已补齐，提前关闭会释放未消费的反向回复。[反向测试](../packages/dify-plugin-async/tests/test_reverse_contract.py)
+具名反向调用 `session.tool` 已补齐，提前关闭会释放未消费的反向回复。[反向测试](../tests/test_reverse_contract.py)
 
 在 Dify 1.20.0 的实际客户端中回放两套插件的输出，daemon 0.6.16 负责生成 SSE，本地 HTTP 服务负责传输。
 21 组产品结果一致，覆盖非 LLM 模型、Notion 分页与正文、Trigger 回调、订阅和错误。
@@ -875,7 +888,7 @@ TTS 的帧携带有序的十六进制音频，MIME 随帧保留。
 插件也可一次返回 `bytearray` 或 `memoryview`。
 对非数组的 LLM 消息列表，候选在所属会话返回一个 `ValidationError` 后结束。
 另外比较的 2,030 组输入变体中，1,961 组的业务结果或归一化错误相同，33 组错误归到所属会话，26 组错误诊断的下标或模型名有变化，10 组体现了已选择的供应商参数透传。
-HTTP 客户端报错的文字随底层实现变化。[适配器测试](../packages/dify-plugin-async/tests/test_openai_model_types.py)
+HTTP 客户端报错的文字随底层实现变化。[适配器测试](../tests/test_openai_model_types.py)
 
 ### 11.10 正向动作复核中的真实业务差异
 
@@ -884,17 +897,17 @@ HTTP 客户端报错的文字随底层实现变化。[适配器测试](../packag
 
 | 场景 | 修复和验证 |
 | --- | --- |
-| Tool、Agent 和 Datasource | stdio 使用与发布版相同的 Pydantic JSON 编码，具名反向 Tool 可以转发嵌套文件、选择器、日期和定点数，网盘分页保留日期游标。插件可以直接读取消息的枚举、日志 ID、文本和 JSON。Agent 或在线文档转发本地 Tool 的 4 MiB 文件时，512 个数据块及一个空结束块可完整还原文件。网盘下载继续按第 3.2 节约定的接收端能力选格式。[反向调用](../packages/dify-plugin-async/tests/test_reverse_contract.py) · [Agent](../packages/dify-plugin-async/tests/test_agent.py) |
-| 模型作者和供应商 | 流与非流都按插件定义的价格计费，同一组 5 个 token 在两套插件都返回 10 EUR。子类可以修改模型声明和非流结果，附件及推理历史能通过供应商自定义的消息转换。补回已声明的 JSON/XML 模板、参数别名和必填默认值，供应商自有字段可继续透传。用官方华为云代码和文心模型声明对受控 HTTP 端点验证。[计价与声明](../packages/dify-plugin-async/tests/test_model_metadata.py) · [模型协议](../packages/dify-plugin-async/tests/test_model_protocol.py) · [供应商请求](../packages/dify-plugin-async/tests/test_http_calls.py) |
-| Endpoint 与 Trigger | Werkzeug 的关闭回调在原请求任务执行，可以重置该请求的 ContextVar。同步响应迭代器使用同一个工作线程读取和收尾，八个并发 SQLite 流均可完整交付。Trigger 调用响应自定义的编码方法，gzip 回调的头和压缩正文一致。[HTTP 响应测试](../packages/dify-plugin-async/tests/test_endpoint_actions.py) |
-| 文件和音频 | 上传成功的回执按 HTTP 字符集读取。非 LLM 适配器恢复各自的供应商 I/O 超时。stdio 输入默认上限增至 128 MiB，容纳 Dify 1.20.0 独立语音入口接受的 30 MiB 录音，以及默认工作流 ASR 工具接受的 50 MiB 音频经十六进制编码后的请求。连接在空闲前释放已解析的输入，daemon 的输出帧上限独立生效。[语音请求](../packages/dify-plugin-async/tests/test_model_actions.py) · [文件回执](../packages/dify-plugin-async/tests/test_file_upload.py) · [Dify 录音入口](https://github.com/langgenius/dify/blob/1.20.0/api/services/audio_service.py#L187-L195) · [工作流 ASR](https://github.com/langgenius/dify/blob/1.20.0/api/core/tools/builtin_tool/providers/audio/tools/asr.py#L39-L53) |
-| 验收可信度 | 差分验收核验已安装的正式 SDK，读取最后一个动作之后的输出并检查候选进程退出。向最后一次请求加入第二个 `end` 时，Python 和 Go 验收均会失败。根测试入口按两个套件合计的失败数和覆盖率判断结果，异步节点名可直接回放。[stdio 验收](../packages/dify-plugin-async/tests/acceptance/forward_stdio.py) · [daemon 验收](../packages/dify-plugin-async/tests/daemon/forward_test.go) · [测试入口回归](../tests/test_suite_runner.py) |
+| Tool、Agent 和 Datasource | stdio 使用与发布版相同的 Pydantic JSON 编码，具名反向 Tool 可以转发嵌套文件、选择器、日期和定点数，网盘分页保留日期游标。插件可以直接读取消息的枚举、日志 ID、文本和 JSON。Agent 或在线文档转发本地 Tool 的 4 MiB 文件时，512 个数据块及一个空结束块可完整还原文件。网盘下载继续按第 3.2 节约定的接收端能力选格式。[反向调用](../tests/test_reverse_contract.py) · [Agent](../tests/test_agent.py) |
+| 模型作者和供应商 | 流与非流都按插件定义的价格计费，同一组 5 个 token 在两套插件都返回 10 EUR。子类可以修改模型声明和非流结果，附件及推理历史能通过供应商自定义的消息转换。补回已声明的 JSON/XML 模板、参数别名和必填默认值，供应商自有字段可继续透传。用官方华为云代码和文心模型声明对受控 HTTP 端点验证。[计价与声明](../tests/test_model_metadata.py) · [模型协议](../tests/test_model_protocol.py) · [供应商请求](../tests/test_http_calls.py) |
+| Endpoint 与 Trigger | Werkzeug 的关闭回调在原请求任务执行，可以重置该请求的 ContextVar。同步响应迭代器使用同一个工作线程读取和收尾，八个并发 SQLite 流均可完整交付。Trigger 调用响应自定义的编码方法，gzip 回调的头和压缩正文一致。[HTTP 响应测试](../tests/test_endpoint_actions.py) |
+| 文件和音频 | 上传成功的回执按 HTTP 字符集读取。非 LLM 适配器恢复各自的供应商 I/O 超时。stdio 输入默认上限增至 128 MiB，容纳 Dify 1.20.0 独立语音入口接受的 30 MiB 录音，以及默认工作流 ASR 工具接受的 50 MiB 音频经十六进制编码后的请求。连接在空闲前释放已解析的输入，daemon 的输出帧上限独立生效。[语音请求](../tests/test_model_actions.py) · [文件回执](../tests/test_file_upload.py) · [Dify 录音入口](https://github.com/langgenius/dify/blob/1.20.0/api/services/audio_service.py#L187-L195) · [工作流 ASR](https://github.com/langgenius/dify/blob/1.20.0/api/core/tools/builtin_tool/providers/audio/tools/asr.py#L39-L53) |
+| 验收可信度 | 差分验收核验已安装的正式 SDK，读取最后一个动作之后的输出并检查候选进程退出。向最后一次请求加入第二个 `end` 时，Python 和 Go 验收均会失败。根测试入口按两个套件合计的失败数和覆盖率判断结果，异步节点名可直接回放。[stdio 验收](../tests/acceptance/forward_stdio.py) · [daemon 验收](../tests/daemon/forward_test.go) |
 
 最终 wheel 的 SHA-256 是 `ec8a3dbec7f1c5ff0865b38a9ff6ebe421aea8cbfb1c7cb2e9cbafdd7d7b37f1`，从同一份 sdist 重新构建得到相同字节。
 Python 3.12.13 和 3.13.15 分别从独立环境安装该 wheel，异步套件各通过 246 项。
 四个官方 daemon 镜像各安装同一批 8 个插件，合计 32 次冷安装、152 次缺参请求、152 次正常请求。
 每个版本都在各自的编译产物中按 0.11.1 核验字段、数值表示和终止顺序。
-0.6.10 的 OAuth 撤销覆盖范围仍是本地 stdio，该版没有相应的 HTTP 管理路由。[镜像复验方法](../packages/dify-plugin-async/tests/acceptance/README.md)
+0.6.10 的 OAuth 撤销覆盖范围仍是本地 stdio，该版没有相应的 HTTP 管理路由。[镜像复验方法](../tests/acceptance/README.md)
 
 Dify 1.20.0 的内置工作流 `audio/asr` 经实际模型 HTTP 客户端、daemon 0.6.16 和已安装插件读取了恰好 50 MiB 的 PCM WAV，得到 1,638 秒。
 前后的短录音均返回 3 秒。
@@ -908,14 +921,14 @@ Dify 1.20.0 的内置工作流 `audio/asr` 经实际模型 HTTP 客户端、daem
 12 月 5 日采用首个非空正文决定解析模式，保留角色和工具调用等前导帧。
 Werkzeug 的同步关闭回调若执行阻塞 I/O，会占用原请求所在的事件循环。
 同步迭代器应在自己的线程内创建线程限定资源，需要等待 I/O 的清理可放在异步正文的 `finally`。
-任务组错误帧列出子异常类型和发生位置，子异常的任意文本可能包含签名 URL，因而仅由顶层业务错误提供公开描述。[错误帧回归](../packages/dify-plugin-async/tests/test_connection.py)
+任务组错误帧列出子异常类型和发生位置，子异常的任意文本可能包含签名 URL，因而仅由顶层业务错误提供公开描述。[错误帧回归](../tests/test_connection.py)
 
 ### 11.11 结构化输出、并发语音和 HTTP 响应清理
 
 2026 年 12 月 5 日以 0.11.1 正式 wheel 和上一版异步 wheel 为基线，在独立插件进程回放同一组模型输入。
 新版按首个非空文本识别 JSON/XML 围栏，立即转交前导角色、工具、音频和用量等字段。
 此前严格解析失败的 120 个 JSON 和 130 个 XML 均得到预期文档，其余 965 组的完整帧与 0.11.1 逐字段相同。
-另有 18 个用例核对首块的即时交付、跨块围栏、空流、供应商异常和结束顺序。[模型实现](../packages/dify-plugin-async/src/dify_plugin_async/model.py) · [流式回归](../packages/dify-plugin-async/tests/test_model_protocol.py)
+另有 18 个用例核对首块的即时交付、跨块围栏、空流、供应商异常和结束顺序。[模型实现](../src/dify_plugin_sdk/model.py) · [流式回归](../tests/test_model_protocol.py)
 
 语音请求按块将十六进制内容写入可定位的临时文件，在调用模型前释放已解析的请求文本。
 在 daemon 0.6.16 实际安装的插件中，分别让 1、2、4 个模型调用各持有一份 50 MiB PCM WAV 并同时等待，定稿包再复跑四路同时发起的场景。
@@ -923,14 +936,14 @@ Werkzeug 的同步关闭回调若执行阻塞 I/O，会占用原请求所在的�
 每份 WAV 共 52,428,800 字节，模型读到全部 52,428,756 字节 PCM，校验和一致并返回 1,638 秒。
 四个临时文件结束后均已删除，文件描述符从 8 恢复到 8。
 突发输入期间另一个短请求实测用时 227 ms，四个模型均已进入等待后用时 1.08 ms。
-接收和解析单个完整的 stdio JSON 行仍会产生内存峰值。[语音回归](../packages/dify-plugin-async/tests/test_model_actions.py) · [临时文件和取消](../packages/dify-plugin-async/tests/test_model_modal.py)
+接收和解析单个完整的 stdio JSON 行仍会产生内存峰值。[语音回归](../tests/test_model_actions.py) · [临时文件和取消](../tests/test_model_modal.py)
 
 stdio 每条连接的 `MAX_ACTIVE_REQUEST_BYTES` 默认 512 MiB，按活动正向请求的初始 JSON 行字节数计费，包含换行，结束时释放。
 单帧读取限额 `MAX_INPUT_FRAME_BYTES` 默认 128 MiB，按终止 LF 之前的字节数判断。
 例如上限为 128 字节时，128 字节的内容加一个 LF 可以读入，其活动请求额度为 129 字节。
 这个默认值可同时接纳四个各约 100 MiB 的编码请求和普通小请求。
 把限额设为 200 MiB 后，第一个 50 MiB 录音等待时，第二个收到本会话的 `BufferError` 和 `end`，期间短录音正常完成，释放配额后重试第二个录音成功。
-反向应答使用独立的缓冲额度。[配置和入场控制](../packages/dify-plugin-async/src/dify_plugin_async/plugin.py) · [字节边界回归](../packages/dify-plugin-async/tests/test_connection.py)
+反向应答使用独立的缓冲额度。[配置和入场控制](../src/dify_plugin_sdk/plugin.py) · [字节边界回归](../tests/test_connection.py)
 
 OpenAI 兼容转录适配器从调用方文件的当前位置读取音频，把大于 64 KiB 的 multipart 请求体暂存到临时文件。
 它在最终响应头到达后释放请求体。
@@ -940,7 +953,7 @@ OpenAI 兼容转录适配器从调用方文件的当前位置读取音频，把�
 当源文件每次只提供 16 字节时，读取 256 KiB 所需的线程池工作项从 16,385 个降至 129 个。
 包含本地 HTTP 往返和结果解析的一次独立转录实测从中间候选的 585 ms 降至 18 ms。
 在单次读取间检查取消，并限制每批的字节数和读取次数，以便其他请求取得工作线程。
-入站音频和出站请求体在发送时可能各占一份临时存储，使用 tmpfs 时这些页也计入容器内存。[转录适配器](../packages/dify-plugin-async/src/dify_plugin_async/openai_model_types.py) · [供应商请求回归](../packages/dify-plugin-async/tests/test_openai_model_types.py)
+入站音频和出站请求体在发送时可能各占一份临时存储，使用 tmpfs 时这些页也计入容器内存。[转录适配器](../src/dify_plugin_sdk/openai_model_types.py) · [供应商请求回归](../tests/test_openai_model_types.py)
 
 Dify 1.20.0 的工作流 `audio/asr` 经 daemon 0.6.16 和定稿插件转录短录音、50 MiB WAV、短录音，依次返回 3 秒、1,638 秒和 3 秒。
 独立语音入口转录 30 MiB WAV 返回 983 秒，50 MiB 请求按产品的 30 MiB 上限在调用插件前被拒绝。
@@ -949,7 +962,7 @@ Dify 1.20.0 的工作流 `audio/asr` 经 daemon 0.6.16 和定稿插件转录短�
 Endpoint 和 Trigger 可以用 `call_on_close_in_worker(response, callback)` 登记允许跨线程的阻塞清理。
 SDK 关闭正文后，在有界工作线程中按登记顺序运行这些回调，再在原任务执行 Werkzeug 的 `Response.close()`，以便普通回调重置原请求的 ContextVar。
 八个工作线程全部占用时，排队和执行中反复取消都能等待清理完成，上传文件在此期间仍可读取，其他请求继续执行。
-缓冲响应、流式响应、多值头和 Trigger 的 gzip 正文与上一版一致。[接口和示例](../packages/dify-plugin-async/README.md) · [关闭顺序和异常回归](../packages/dify-plugin-async/tests/test_endpoint_actions.py)
+缓冲响应、流式响应、多值头和 Trigger 的 gzip 正文与上一版一致。[接口和示例](../README.md) · [关闭顺序和异常回归](../tests/test_endpoint_actions.py)
 
 镜像、产品和供应商专项验收使用 wheel `752058c1606269869557a9b87ea2adfa9dab3885596d1541df970bae5d49040d`。
 随后在 README 补充输入行的 LF 计数口径，最终 wheel 的 SHA-256 为 `bda110098ac6d615f948238581ca7f8acedd6b536660b32c3a99213416807a2b`，从对应 sdist 重建获得相同字节。
@@ -960,7 +973,7 @@ Python 3.12 上对异步包单独收集覆盖率，这 265 项测试覆盖 89.86
 daemon 0.6.10、0.6.14、0.6.15、0.6.16 的官方镜像各测试 8 个插件和 38 个正向动作，共 152 次缺参请求与 152 次随后成功的请求，逐项核对业务值、错误和终止顺序。
 32 个版本与插件组合中，31 个经公开 PyPI 冷安装成功，含下载超时后重试成功的 0.6.14 和 0.6.15 Endpoint。
 0.6.16 的 Website Datasource 两次在下载依赖时触发 120 秒无进展超时。
-在同一官方镜像使用本地 HTTP 包索引，逐项校验 24 份第三方 wheel 与锁文件的 SHA-256 后，这个插件在断开外网的容器内完成冷安装，两项动作均通过。[镜像验收方法](../packages/dify-plugin-async/tests/acceptance/README.md)
+在同一官方镜像使用本地 HTTP 包索引，逐项校验 24 份第三方 wheel 与锁文件的 SHA-256 后，这个插件在断开外网的容器内完成冷安装，两项动作均通过。[镜像验收方法](../tests/acceptance/README.md)
 
 ### 11.12 工具流、Endpoint 分帧与交付包复验
 
@@ -969,15 +982,15 @@ daemon 0.6.10、0.6.14、0.6.15、0.6.16 的官方镜像各测试 8 个插件和
 其余 3 组让同一个 ID 对应不同索引，或让同一索引对应不同 ID。
 0.11.1 接受了这三组输入，候选返回 `InvokeError`。
 每个请求都收到一次 `end`。
-在两个工具交替发送共 20,000 个参数分片的本地探针中，组装约 60 KB 参数的 Python 分配峰值从中间实现的 9.9 MB 降至 0.38 MB。[工具流回归](../packages/dify-plugin-async/tests/test_model_protocol.py)
+在两个工具交替发送共 20,000 个参数分片的本地探针中，组装约 60 KB 参数的 Python 分配峰值从中间实现的 9.9 MB 降至 0.38 MB。[工具流回归](../tests/test_model_protocol.py)
 
 Endpoint 按实际编码的会话 ID、响应头和换行计算帧长。
 6 MiB 文件分别从同步和异步生成器发出，两次重组的文件均与原件相同，空块保留，最大完整帧分别为 5,242,879 和 5,242,880 字节。
-在下一条进度消息发出时，两条路径均已释放文件读取的内存，取消后响应体和响应各关闭一次。[Endpoint 回归](../packages/dify-plugin-async/tests/test_endpoint_actions.py)
+在下一条进度消息发出时，两条路径均已释放文件读取的内存，取消后响应体和响应各关闭一次。[Endpoint 回归](../tests/test_endpoint_actions.py)
 
 Embedding 在发出请求前检查上下文和批次上限。
 重排接受空结果，拒绝指向输入文档以外的索引。
-若供应商忽略正数 `top_n`，SDK 在排序后执行该上限。[模型适配器回归](../packages/dify-plugin-async/tests/test_openai_model_types.py)
+若供应商忽略正数 `top_n`，SDK 在排序后执行该上限。[模型适配器回归](../tests/test_openai_model_types.py)
 
 Python 3.12.13 和 3.13.15 各通过 294 项异步测试，均启用发布版 0.11.1 的对照。
 两版的行覆盖率分别为 90.35% 和 90.46%，分支覆盖率分别为 81.15% 和 81.24%，通过异步包的 90% 行和 80% 分支门槛。
@@ -986,9 +999,9 @@ Python 3.12.13 和 3.13.15 各通过 294 项异步测试，均启用发布版 0.
 2026-12-07 当时候选 wheel 的 SHA-256 为 `c81dd08e3e505c797171c420d1bcf9fcd90d1d0df1d24ac3be20502903767de1`。
 其中 40 个包文件与源码和 sdist 逐字节一致。
 在 Linux 主机上使用 Python 3.12.13 和 uv 0.13.13 离线安装，daemon 0.6.10、0.6.14、0.6.15、0.6.16 各通过 38 个正常请求和 38 个错误请求，共 304 次请求、56 次安装就绪。
-此次复验覆盖本地 stdio，历史产品和镜像验证对应的版本见 §11.6 至 §11.11。[38 个动作的协议对照](../packages/dify-plugin-async/tests/acceptance/forward_actions.py) · [daemon 验收](../packages/dify-plugin-async/tests/daemon)
+此次复验覆盖本地 stdio，历史产品和镜像验证对应的版本见 §11.6 至 §11.11。[38 个动作的协议对照](../tests/acceptance/forward_actions.py) · [daemon 验收](../tests/daemon)
 
-2026-12-12 增加了[工具流](../packages/dify-plugin-async/tests/test_tool_calls.py)、[运行时输出](../packages/dify-plugin-async/tests/test_runtime_output.py)和[模型响应](../packages/dify-plugin-async/tests/test_model_responses.py)的回归测试。
+2026-12-12 增加了[工具流](../tests/test_tool_calls.py)、[运行时输出](../tests/test_runtime_output.py)和[模型响应](../tests/test_model_responses.py)的回归测试。
 当时在 Python 3.12.13 下通过 366 项异步测试（97.47% 行、94.81% 分支）与 1,838 项同步测试。
 
 ### 11.13 2026-12-14 取消、并行工具调用和产品协议复验
@@ -1000,23 +1013,23 @@ wheel 的 SHA-256 为 `92b5bd0264eb1c24530d9e1bfd53e125a36faa9c3cca507288fa8bd66
 | 验证范围 | 结果 |
 | --- | --- |
 | 仓库与解释器 | `just check`、异步源码 `ty check src` 通过。同步测试 1,838 项通过。Python 3.12.13 与 3.13.15 的异步测试各 842 项通过。3.12 的行覆盖率为 97.53%，分支覆盖率为 94.87%。 |
-| [正向协议](../packages/dify-plugin-async/tests/daemon/forward_test.go) | `just test-async-forward` 和 daemon 0.6.17 的 8 个实际安装包覆盖 38 个动作。每个动作都比较缺字段时的错误和随后正常请求的输出，检查终止帧及会话恢复。 |
-| [安装与运行](../packages/dify-plugin-async/tests/daemon/stdio_test.go) | `just test-async-daemon` 在 0.6.17 上验证 Tool、Model、Drive 的默认安装与镜像安装。 |
-| [工作流](../packages/dify-plugin-async/tests/dify/workflow.py) | Dify 1.20.0 与 daemon 0.6.15 通过双租户验证。同步与异步 Tool 分别通过阻塞和流式请求。12 次运行中，8 次读写成功，4 次读取不存在的键返回预期错误。响应和持久化记录一致。 |
-| [网盘](../packages/dify-plugin-async/tests/dify/drive.py) | 同一环境的草稿与发布后的 worker 各通过 4 个场景。1 KiB 和 3 MiB 加 1 字节可直接下载。7 MiB 超出单帧限制时默认显式报错，启用分块后取回的文件与原件逐字节相同。 |
+| [正向协议](../tests/daemon/forward_test.go) | `just test-async-forward` 和 daemon 0.6.17 的 8 个实际安装包覆盖 38 个动作。每个动作都比较缺字段时的错误和随后正常请求的输出，检查终止帧及会话恢复。 |
+| [安装与运行](../tests/daemon/stdio_test.go) | `just test-async-daemon` 在 0.6.17 上验证 Tool、Model、Drive 的默认安装与镜像安装。 |
+| [工作流](../tests/dify/workflow.py) | Dify 1.20.0 与 daemon 0.6.15 通过双租户验证。同步与异步 Tool 分别通过阻塞和流式请求。12 次运行中，8 次读写成功，4 次读取不存在的键返回预期错误。响应和持久化记录一致。 |
+| [网盘](../tests/dify/drive.py) | 同一环境的草稿与发布后的 worker 各通过 4 个场景。1 KiB 和 3 MiB 加 1 字节可直接下载。7 MiB 超出单帧限制时默认显式报错，启用分块后取回的文件与原件逐字节相同。 |
 | Dify 产品解析器 | 分别调用 1.20.0 和 1.21.0 的 HTTP 序列化器、工具消息模型与严格分块合并器。中文请求头、二进制正文、重复响应头及工作流文件标记通过往返检查。每版对 Tool 和 Agent 各校验 5 种文件长度。1.21.0 的验证范围限于产品代码。 |
 
 daemon 0.6.17 的[旧版补丁检测](https://github.com/langgenius/dify-plugin-daemon/blob/0.6.17/internal/core/local_runtime/patch.go#L25-L47)只识别同步包名。
 上述 6 次安装均记录了 `failed to get the version of the plugin sdk`，随后跳过旧版补丁，启动并完成调用。
 单独在异步包环境执行 `ty check tests` 还有 103 条诊断，其中 53 条是缺少其他运行环境的导入，其余涉及模拟对象、故意构造的异常输入、类型标注等。
 
-[取消与关闭测试](../packages/dify-plugin-async/tests/test_http_message.py)覆盖了在响应清理期间调用 `Plugin.cancel`、原任务恢复上下文、清理超时和异步迭代器释放。
-[真实管道测试](../packages/dify-plugin-async/tests/test_connection.py)覆盖了插件在 `TaskGroup` 内产出数据时取消单个请求，检查同一连接的其他请求能够完成。
+[取消与关闭测试](../tests/test_http_message.py)覆盖了在响应清理期间调用 `Plugin.cancel`、原任务恢复上下文、清理超时和异步迭代器释放。
+[真实管道测试](../tests/test_connection.py)覆盖了插件在 `TaskGroup` 内产出数据时取消单个请求，检查同一连接的其他请求能够完成。
 关闭生成器时只过滤异常组里的正常退出信号，真实子任务异常仍须传播。[Python TaskGroup](https://docs.python.org/3.13/library/asyncio-task.html#task-groups) · [AnyIO 清理](https://anyio.readthedocs.io/en/stable/cancellation.html#finalization)
 
-[模型协议测试](../packages/dify-plugin-async/tests/test_model_protocol.py)检查了并行工具参数归属、迟到的 ID 与索引、主候选、计费和截断。
+[模型协议测试](../tests/test_model_protocol.py)检查了并行工具参数归属、迟到的 ID 与索引、主候选、计费和截断。
 供应商明确报告 `finish_reason="length"` 时，适配器保留可用正文并丢弃本轮工具调用，以免发送不完整的参数。
-[反向协议测试](../packages/dify-plugin-async/tests/test_reverse_contract.py)验证同一提供方的不同凭据、工作流文件标记和错误恢复。
+[反向协议测试](../tests/test_reverse_contract.py)验证同一提供方的不同凭据、工作流文件标记和错误恢复。
 工具可以读取 `meta.file`，但 Dify 1.20 和 1.21 的[文件转换器](https://github.com/langgenius/dify/blob/1.21.0/api/core/tools/utils/message_transformer.py#L158-L188)会跳过直接转发的文件字典。
 需要向工作流交付文件时，应显式返回具有读取权限的文件内容。
 本轮沿用第 12 节所述的外部 TLS 发布条件。
@@ -1027,10 +1040,10 @@ daemon 0.6.17 的[旧版补丁检测](https://github.com/langgenius/dify-plugin-
 37 个生产 Python 文件中有 24 个发生变化，源码从 10,793 行减至 10,378 行。
 使用 Ruff 0.17.5 单独运行 C901，复杂度超过 10 的函数从 22 个降至 15 个。
 
-- [工具调用](../packages/dify-plugin-async/src/dify_plugin_async/tool_calls.py)在收到分片时校验一次，重复的头信息与参数长度共用索引。按原批次回放仍能处理最后一片才绑定的 ID 和序号。
+- [工具调用](../src/dify_plugin_sdk/tool_calls.py)在收到分片时校验一次，重复的头信息与参数长度共用索引。按原批次回放仍能处理最后一片才绑定的 ID 和序号。
   在 Python 3.12 的 4 路并行、每路 4,096 片样例中，保留内存从约 168 KB 降至 157 KB。片长组合较多的短流可能占用更多索引空间。
-- [反向调用](../packages/dify-plugin-async/src/dify_plugin_async/invoke_message.py)共用逐帧校验和关闭逻辑。模型钩子保留多模态内容、工具调用历史、计费文本及插件对数值类型错误与溢出的不同映射。
-- [响应清理](../packages/dify-plugin-async/tests/test_http_message.py)在编码器、响应体和工作线程回调完成后再传递取消。新增的四组用例验证，清理期间的取消不会吞掉帧超限或编码器关闭错误。
+- [反向调用](../src/dify_plugin_sdk/invoke_message.py)共用逐帧校验和关闭逻辑。模型钩子保留多模态内容、工具调用历史、计费文本及插件对数值类型错误与溢出的不同映射。
+- [响应清理](../tests/test_http_message.py)在编码器、响应体和工作线程回调完成后再传递取消。新增的四组用例验证，清理期间的取消不会吞掉帧超限或编码器关闭错误。
   同步响应在专用线程完成读取和关闭后释放并发额度，不再排队等待默认线程池执行线程回收。专用线程可能稍后才退出。
 
 最终 wheel 的 SHA-256 为 `e9580e2d6710466e6144f3946b624f529ead159dc21fe9c26ecb0dfd0000ce73`。
@@ -1041,8 +1054,8 @@ wheel、源码包和工作区中的 40 个 SDK 文件逐字节一致。
 | 验证范围 | 结果 |
 | --- | --- |
 | 仓库与解释器 | `just check`、异步包 `ty check src`、同步测试 1,838 项通过。Python 3.12.13 与 3.13.15 各通过 857 项异步测试。3.12 的行覆盖率为 97.56%，分支覆盖率为 94.84%。 |
-| [已发布 SDK 与 daemon](../packages/dify-plugin-async/tests/daemon/forward_test.go) | 以 `dify-plugin==0.11.1` 为对照，直接调用和 daemon 0.6.17 的 8 个插件包均通过 38 个动作的异常与正常请求。Tool、Model、Drive 的默认及镜像安装均通过。§11.13 所述的版本探测日志仍会出现。 |
-| [Dify 1.20.0 与 daemon 0.6.15](../packages/dify-plugin-async/tests/dify/README.md) | 双租户隔离通过。12 次工作流执行含 8 次读写成功与 4 次预期的键缺失错误。草稿和发布后的 worker 各通过 4 个网盘场景，包括 7 MiB 文件的默认拒绝与启用分块后的逐字节校验。 |
+| [已发布 SDK 与 daemon](../tests/daemon/forward_test.go) | 以 `dify-plugin==0.11.1` 为对照，直接调用和 daemon 0.6.17 的 8 个插件包均通过 38 个动作的异常与正常请求。Tool、Model、Drive 的默认及镜像安装均通过。§11.13 所述的版本探测日志仍会出现。 |
+| [Dify 1.20.0 与 daemon 0.6.15](../tests/dify/README.md) | 双租户隔离通过。12 次工作流执行含 8 次读写成功与 4 次预期的键缺失错误。草稿和发布后的 worker 各通过 4 个网盘场景，包括 7 MiB 文件的默认拒绝与启用分块后的逐字节校验。 |
 | Dify 1.20.0 与 1.21.0 产品代码 | HTTP 二进制正文、中文路径与请求头、重复响应头和文件标记均通过往返检查。每版对 Tool、Agent 分别使用两种帧上限和五种文件长度，共完成 20 次严格分块合并。1.21.0 仅验证产品解析器。 |
 
 单独运行异步包 `ty check tests` 仍有 §11.13 所述的 103 条诊断。
@@ -1052,10 +1065,10 @@ wheel、源码包和工作区中的 40 个 SDK 文件逐字节一致。
 
 Dify 和 Plugin Daemon 的协议及调用行为是本轮兼容边界。
 插件作者需要适配新的 Python 接口。
-[正向模型](../packages/dify-plugin-async/src/dify_plugin_async/model.py)和[其他模型类型](../packages/dify-plugin-async/src/dify_plugin_async/model_modal.py)使用十种带 `slots` 的请求数据类，凭据和正文不会出现在它们自动生成的字符串表示中。
+[正向模型](../src/dify_plugin_sdk/model.py)和[其他模型类型](../src/dify_plugin_sdk/model_modal.py)使用十种带 `slots` 的请求数据类，凭据和正文不会出现在它们自动生成的字符串表示中。
 供应商通过 `def prepare_request` 处理参数，随后由 SDK 解析参数规则并在同一次调用中复用价格快照。
-[反向 LLM](../packages/dify-plugin-async/src/dify_plugin_async/model_invocations.py) 和[反向 Tool](../packages/dify-plugin-async/src/dify_plugin_async/tool_invocations.py) 分别使用 `LLMInvocation` 和 `ToolInvocation`。
-[网盘插件](../packages/dify-plugin-async/tests/plugin/drive/drive.py) 从 `self.runtime.credentials` 读取凭据，浏览和下载钩子接收已经校验的请求。
+[反向 LLM](../src/dify_plugin_sdk/model_invocations.py) 和[反向 Tool](../src/dify_plugin_sdk/tool_invocations.py) 分别使用 `LLMInvocation` 和 `ToolInvocation`。
+[网盘插件](../tests/plugin/drive/drive.py) 从 `self.runtime.credentials` 读取凭据，浏览和下载钩子接收已经校验的请求。
 
 相对 §11.14 的工作区快照，异步 SDK 源码中的无参数 `dict` 标注从 290 处降到 0 处。
 统计范围包括函数参数、返回值、带注解的变量及类型别名。
@@ -1064,9 +1077,9 @@ Dify 和 Plugin Daemon 的协议及调用行为是本轮兼容边界。
 源码 Python 文件共 11,009 行，比基线增加 631 行。
 本轮只增加了开发依赖 Hypothesis，用于生成交错的工具调用片段。
 
-[连接](../packages/dify-plugin-async/src/dify_plugin_async/plugin.py)每次启动时创建自己的任务组和活动请求表。
-[会话](../packages/dify-plugin-async/src/dify_plugin_async/session.py)管理反向回包和连接共享的字节额度，[帧编码](../packages/dify-plugin-async/src/dify_plugin_async/frames.py)统一计算消息信封、十六进制和 base64 的预算。
-[取消测试](../packages/dify-plugin-async/tests/test_runtime_output.py)覆盖启动中断、断管发生在响应清理前后、请求自取消，以及处理过子任务失败后再次取消。
+[连接](../src/dify_plugin_sdk/plugin.py)每次启动时创建自己的任务组和活动请求表。
+[会话](../src/dify_plugin_sdk/session.py)管理反向回包和连接共享的字节额度，[帧编码](../src/dify_plugin_sdk/frames.py)统一计算消息信封、十六进制和 base64 的预算。
+[取消测试](../tests/test_runtime_output.py)覆盖启动中断、断管发生在响应清理前后、请求自取消，以及处理过子任务失败后再次取消。
 测试分别验证了兄弟会话可以继续使用连接、断管清理受关停期限约束，以及终止帧顺序。
 
 最终 wheel 的 SHA-256 为 `fc5882adce4ff296c00cbc3c25dd83f4a081ca284cc27e54babcb5204f08cd40`。
@@ -1075,8 +1088,8 @@ Dify 和 Plugin Daemon 的协议及调用行为是本轮兼容边界。
 | 验证范围 | 实测结果 |
 | --- | --- |
 | 仓库与解释器 | `just check`、异步包 `ty check src`、同步测试 1,838 项通过。Python 3.12.13 和 3.13.15 各通过异步测试 949 项。3.12 行覆盖率 97.72%，分支覆盖率 95.08%。 |
-| [0.11.1 与 daemon 0.6.17](../packages/dify-plugin-async/tests/acceptance/README.md) | 独立安装的 wheel 和 daemon 中安装的 8 个插件包均通过 38 个正向动作、40 组用例。每组先发送缺字段请求，再发送有效请求。Tool、Model、Drive 的默认和镜像安装全部通过。 |
-| [Dify 1.20.0 和 daemon 0.6.15](../packages/dify-plugin-async/tests/dify/README.md) | 双租户 Tool 隔离通过。工作流 12 次调用与 0.11.1 及数据库记录一致，包括 8 次成功和 4 次预期的键缺失。Drive 的草稿与发布流程共 8 组场景通过，含 7 MiB 默认拒绝及启用分块后的逐字节校验。 |
+| [0.11.1 与 daemon 0.6.17](../tests/acceptance/README.md) | 独立安装的 wheel 和 daemon 中安装的 8 个插件包均通过 38 个正向动作、40 组用例。每组先发送缺字段请求，再发送有效请求。Tool、Model、Drive 的默认和镜像安装全部通过。 |
+| [Dify 1.20.0 和 daemon 0.6.15](../tests/dify/README.md) | 双租户 Tool 隔离通过。工作流 12 次调用与 0.11.1 及数据库记录一致，包括 8 次成功和 4 次预期的键缺失。Drive 的草稿与发布流程共 8 组场景通过，含 7 MiB 默认拒绝及启用分块后的逐字节校验。 |
 | 1.20.0 和 1.21.0 的产品解析器 | 通过真实 SDK 和 daemon 0.6.17 的 Go 转换路径，用内存输入输出替代应用网络。每版通过 20 组普通及结构化反向请求、29 组正向消息与文件还原。覆盖空调用列表、非空引用、512 字节和 5 MiB 帧上限及双文件交错转发。1.21.0 的验证限于产品代码。 |
 
 两个版本的 Dify 都要求助手历史的 `tool_calls` 是列表。
@@ -1087,27 +1100,27 @@ Dify 和 Plugin Daemon 的协议及调用行为是本轮兼容边界。
 
 异步包独立环境运行 `ty check tests` 仍报告 91 条诊断，其中 69 条为依赖其他运行环境的导入。
 其余诊断包括 Werkzeug 的同步响应类型、测试对 asyncio 私有传输对象的访问和刻意传入的非法参数。
-[独立 TLS 验收](../packages/dify-plugin-async/tests/acceptance/tls_release.py)本轮仍是 20 项通过、9 项失败，涉及 CONNECT 后证书错误、握手取消和连接释放。
+[独立 TLS 验收](../tests/acceptance/tls_release.py)本轮仍是 20 项通过、9 项失败，涉及 CONNECT 后证书错误、握手取消和连接释放。
 第 12 节记录相关发布条件。
 
 ### 11.16 2026-12-15 发布前验收
 
 此次验证使用 `dify-plugin-async==0.12.0a1`，wheel 的 SHA-256 为 `fefaf574536572eb401b3e70e4a63f403886b4190509e6f54015846aace28a0d`。
 核对了 15 个包含候选 wheel 的插件包，归档中 wheel 的字节均与独立构建一致。
-[打包脚本](../packages/dify-plugin-async/tests/daemon/check.py)使用各自的 SDK 锁文件作为解析起点，避免对照插件在冷安装时临时选到镜像未提供的依赖。
+[打包脚本](../tests/daemon/check.py)使用各自的 SDK 锁文件作为解析起点，避免对照插件在冷安装时临时选到镜像未提供的依赖。
 
 | 检查范围 | 结果 |
 | --- | --- |
 | Linux，Python 3.12 和 3.13 | 每个版本通过同步 1,838 项和异步 1,022 项。3.12 异步行覆盖率 97.78%，分支覆盖率 95.03%。`just check`、两套构建及异步包 `ty check src` 通过。单独检查测试树还有 81 条类型诊断，含 53 条导入解析错误。 |
-| [正向动作](../packages/dify-plugin-async/tests/acceptance/forward_actions.py) | 以 0.11.1 进程为基线，38 个动作共 40 组正常与异常请求。daemon 0.6.10、0.6.14、0.6.15、0.6.16、0.6.17 均通过 8 类插件包的动作对照，以及 Tool、Model、Drive 各两种安装路径。前四个版本还通过了对应发行镜像冷安装。§11.13 的旧包名探测日志仍会出现。 |
+| [正向动作](../tests/acceptance/forward_actions.py) | 以 0.11.1 进程为基线，38 个动作共 40 组正常与异常请求。daemon 0.6.10、0.6.14、0.6.15、0.6.16、0.6.17 均通过 8 类插件包的动作对照，以及 Tool、Model、Drive 各两种安装路径。前四个版本还通过了对应发行镜像冷安装。§11.13 的旧包名探测日志仍会出现。 |
 | TCP 调试 | 六类注册声明和资源与 0.11.1 逐帧比较。实际连接 daemon 0.6.15，验证握手、64 次并发回显和反向存储写入、读取。注册被明确拒绝时终止重连并隐藏密钥。调试应使用单独租户，以免断开时移除同名插件。 |
-| [Serverless HTTP](../packages/dify-plugin-async/tests/test_serverless.py) | 在本地使用 daemon 0.6.17 的 Serverless 运行时客户端，通过 96 个正向请求。用该版本的反向写入器和受控存储应答验证 16 个并发 HTTP 事务。另测断连、分片、停读、关停和 Uvicorn 0.35.0 依赖下限。云端 builder、网关和生产部署仍待验证。 |
+| [Serverless HTTP](../tests/test_serverless.py) | 在本地使用 daemon 0.6.17 的 Serverless 运行时客户端，通过 96 个正向请求。用该版本的反向写入器和受控存储应答验证 16 个并发 HTTP 事务。另测断连、分片、停读、关停和 Uvicorn 0.35.0 依赖下限。云端 builder、网关和生产部署仍待验证。 |
 | Dify 解析 | 1.20.0、1.21.0 均通过 29 组正向与 20 组反向消息解析。产品 1.20.0、1.21.0 的反向多模态重排路由和语音识别的重复十六进制解码仍需产品侧确认。SDK 保持 0.11.1 的单次编码。 |
-| [Dify 1.20.0 产品栈](../packages/dify-plugin-async/tests/dify/README.md) | 配套 daemon 0.6.15。跨租户存储隔离、工具反调 LongCat 流式和非流式、停止和断连通过。核对 12 次公开工作流及 PostgreSQL 节点记录，8 次成功各有 3 个节点，4 次预期的缺失键错误各有 2 个节点。网盘草稿和 worker 均验证了小文件、大文件、超限失败及分块重组。 |
+| [Dify 1.20.0 产品栈](../tests/dify/README.md) | 配套 daemon 0.6.15。跨租户存储隔离、工具反调 LongCat 流式和非流式、停止和断连通过。核对 12 次公开工作流及 PostgreSQL 节点记录，8 次成功各有 3 个节点，4 次预期的缺失键错误各有 2 个节点。网盘草稿和 worker 均验证了小文件、大文件、超限失败及分块重组。 |
 | 模型与迁移 | 官方 LongCat、SearXNG 的原插件、0.11.1 和异步移植对照通过，签名智谱插件也通过基线验证。供应商使用本地受控响应。LongCat 计数时保留调用方模式，11 组样本与 0.11.1 一致。历史助手消息的 `function_call` 按完整字符串估算，GPT-2 样本由 16 修正为 26。 |
-| [升级与回滚](../packages/dify-plugin-async/tests/dify/upgrade.md) | 同一插件从 0.11.1 升至 0.12.0a1，回滚到 0.11.1 后凭据和两次写入均可读取。回滚管理操作完成后有 16 次临时未就绪，22.164 秒后恢复。部署时需要以实际调用验证就绪。 |
+| [升级与回滚](../tests/dify/upgrade.md) | 同一插件从 0.11.1 升至 0.12.0a1，回滚到 0.11.1 后凭据和两次写入均可读取。回滚管理操作完成后有 16 次临时未就绪，22.164 秒后恢复。部署时需要以实际调用验证就绪。 |
 
-[持续负载](../packages/dify-plugin-async/tests/dify/stop/load.py)使用 32 并发、7,680 个短会话和 1 个两秒长流，每个会话输出 5 个分片。
+[持续负载](../tests/dify/stop/load.py)使用 32 并发、7,680 个短会话和 1 个两秒长流，每个会话输出 5 个分片。
 本轮采用的参考条件为吞吐量至少达到同步基线的 90%，首帧和完成时间的 P95 均不超过基线的 120%，消息完整、描述符不增长、异步进程在输入关闭后正常退出。
 两版都收到了 38,405 个分片与 7,681 个结束帧。
 
@@ -1119,7 +1132,7 @@ Dify 和 Plugin Daemon 的协议及调用行为是本轮兼容边界。
 该结果反映受控等待和交错输出场景。真实供应商延迟、长时间内存趋势和平台容量需要另行测量。
 调用方应在会话内用 `async with` 消费反向流。已经读到一帧后暂停的独立消费者会保留未读尾部的额度，直至恢复或关闭迭代器。
 
-**正式发布阻断项**仍为[独立 TLS 验收](../packages/dify-plugin-async/tests/acceptance/tls_release.py)。
+**正式发布阻断项**仍为[独立 TLS 验收](../tests/acceptance/tls_release.py)。
 锁定的 HTTPX2 / HTTPCore2 2.18.0 及隔离验证的 2.18.1 均为 20 项通过、9 项失败，涉及 1 项 CONNECT 证书错误后的连接池释放、6 项握手期间取消，以及 2 项公开调用的握手连接回收。
 保留原验收条件，待正式依赖通过后复验。
 
@@ -1134,11 +1147,25 @@ Python 3.12 和 3.13 各通过 1,088 项异步测试，逐文件核对的未覆�
 插件自取消后立即返回或抛出同名取消异常时，stdio 和 Serverless 都保留已发出的数据，随后发送一次错误帧和结束帧。
 事件循环拒绝创建管道连接任务时，SDK 会关闭连接协程及复制的文件描述符。
 
-唯一新增的 `# pragma: no branch` 位于 [Plugin.serve](../packages/dify-plugin-async/src/dify_plugin_async/plugin.py) 的最后一个模式分支。
-[DifyPluginEnv](../packages/dify-plugin-async/src/dify_plugin_async/config.py) 将安装模式限定为三种，新增模式时应同步复核此处。
+唯一新增的 `# pragma: no branch` 位于 [Plugin.serve](../src/dify_plugin_sdk/plugin.py) 的最后一个模式分支。
+[DifyPluginEnv](../src/dify_plugin_sdk/config.py) 将安装模式限定为三种，新增模式时应同步复核此处。
 去掉标记并用同一份执行数据重算，分支覆盖率为 1,899/1,928（98.50%）。
 剩余 58 行和 28 个分支保留在统计中，包括罕见的取消与资源回收路径、协议防御检查、可选插件能力和供应商输入变体。
 优先为可复现的上游行为补测，避免为命中一行而伪造事件循环或解析器的内部状态。
+
+### 11.18 2026-12-15 根项目和同步插件验收
+
+根项目构建 `dify-plugin-sdk==0.12.0a1`，wheel 的 SHA-256 为 `f4200bbcb869476308125f6d1cf427055e146b79c8b4e5b6bdc2588b65fafbb8`。
+Python 3.12 和 3.13 各通过 1,185 项测试，行覆盖率 98.94%，分支覆盖率 98.17%，两个指标分别要求至少 95%。
+将发布版 `dify-plugin==0.11.1` 安装到隔离环境录制协议基线，再在两个 Python 版本上分别安装同一份新 wheel。
+异步与同步插件均通过 38 个动作的 40 个用例，包含注册、正常响应和无效参数的错误及结束帧。
+[进程对照验收](../tests/acceptance/forward_actions.py)会检查导入路径和安装内容，并确认新环境中没有 `dify_plugin` 或 `gevent`。
+
+在 Linux 宿主上使用 daemon 0.6.17 和本地 uv 依赖缓存，分别打包并安装 8 个异步插件和 8 个同步插件。
+[daemon 正向验收](../tests/daemon/forward_test.go)两组各通过 40 项对照，另有 Tool、模型、网盘在默认和镜像两种安装方式下共 6 项 [stdio 验收](../tests/daemon/stdio_test.go)通过。
+旧版 daemon 的补丁逻辑只识别 `dify-plugin`，会记录找不到 SDK 版本并跳过旧补丁，实测新插件仍能启动和调用。
+本轮没有重跑完整 Dify 产品环境或目标 Serverless 平台。
+两个 Python 版本的[严格 TLS 验收](../tests/acceptance/tls_release.py)均为 20 项通过、9 项失败，保留为发布阻断项。
 
 ## 12. 外部依赖、延期事项与后续完善
 
@@ -1146,21 +1173,21 @@ Python 3.12 和 3.13 各通过 1,088 项异步测试，逐文件核对的未覆�
 
 12 月 2 日在三个 HTTPX2/HTTPCore2 版本上复跑了相同的 29 项 TLS 检查。
 2.16.2、2.17.0 和上游 v2.17.1 标签的构建产物都通过 20 项，逐项对照为同样的 9 项失败。
-12 月 3 日再以 PyPI 正式发行的 2.17.1 运行相同的 29 项检查，仍为 20 项通过、9 项失败。[TLS 检查](../packages/dify-plugin-async/tests/acceptance/tls_release.py)
+12 月 3 日再以 PyPI 正式发行的 2.17.1 运行相同的 29 项检查，仍为 20 项通过、9 项失败。[TLS 检查](../tests/acceptance/tls_release.py)
 12 月 5 日在 Python 3.12.13 和 3.13.15 上验证正式版 2.18.0，失败的仍是相同 9 项。
 在 2.18.0 上合用两个上游补丁构建的实验版 HTTPCore2，在 Python 3.12、3.13 和 3.15 上均通过 29 项。
-正式发布须等锁定的正式依赖通过同样的检查。[HTTPX2 2.18.0](https://github.com/pydantic/httpx2/releases/tag/v2.18.0) · [TLS 验收脚本](../packages/dify-plugin-async/tests/acceptance/tls_release.py)
+正式发布须等锁定的正式依赖通过同样的检查。[HTTPX2 2.18.0](https://github.com/pydantic/httpx2/releases/tag/v2.18.0) · [TLS 验收脚本](../tests/acceptance/tls_release.py)
 
 | 事项 | 已确认状态 | 本次处理 |
 | --- | --- | --- |
 | CONNECT 后 TLS 失败占用池容量 | 12 月 5 日 PR 仍开放。单用该补丁恢复 4 项代理场景，合计 24/29。[HTTPX2 #1226](https://github.com/pydantic/httpx2/pull/1226) | SDK 使用公开关闭接口，以正式依赖的 TLS 检查为发布条件。 |
 | AnyIO TLS 握手取消后的 stream 清理 | 12 月 5 日 PR 仍开放。单用该补丁恢复 5 项直连与 SDK 场景，合计 25/29。[HTTPX2 #1335](https://github.com/pydantic/httpx2/pull/1335) | 发布检查同时覆盖直接连接、代理 TLS 和重复取消。 |
 | 依赖版本 | 异步包使用 HTTPX2/HTTPCore2 2.18.0、idna 3.21 和开发依赖 cryptography 51.0.1，构建后端下限为 uv_build 0.13.13。[HTTPX2](https://pypi.org/project/httpx2/2.18.0/) · [HTTPCore2](https://pypi.org/project/httpcore2/2.18.0/) | 此前核验了 37 个 PyPI 包的 823 个发行文件。§11.15 增加 Hypothesis 6.173.3 和传递依赖 sortedcontainers 2.4.0，当前锁文件共包含 39 个 PyPI 包。 |
-| 重定向 Cookie | 响应 URL 的目录超过 1,024 字节时，HTTPX2 会跳过 Cookie 写入。[上游说明](https://github.com/pydantic/httpx2/releases/tag/v2.17.0) | 接受上游的长度限制。常规测试覆盖普通路径和带长查询参数的重定向。[回归用例](../packages/dify-plugin-async/tests/acceptance/test_redirect_cookie.py) |
-| 模型调用参数 | LongCat 声明 `temperature` 最大为 1。Dify 1.20.0 经 daemon 0.6.16 调用异步插件时，受控供应商实收 `3` 和未声明的嵌套选项。供应商可以接受这次调用，也可以拒绝。 | 取值范围和扩展选项由供应商校验。模型适配器按供应商协议编码请求。HTTP 400、HTTP 200 错误正文和已输出部分文本后的流内错误，都能把供应商的原因带回 Dify 模型客户端。[stdio 回归](../packages/dify-plugin-async/tests/test_model_protocol.py) · [产品验收](../packages/dify-plugin-async/tests/dify/longcat.py) |
-| Tool 运行时的凭据类型 | 发布版向插件提供枚举，官方工具中有 21 处枚举成员比较。 | 异步插件从 `dify_plugin_async` 导入 `CredentialType`。三个成员 `API_KEY`、`OAUTH` 和 `UNAUTHORIZED` 的协议值分别为 `api-key`、`oauth2` 和 `unauthorized`，通过 `.value` 可取到原字符串。[Tool 回归](../packages/dify-plugin-async/tests/test_tool_actions.py) |
-| 模型结果中的 `system_fingerprint` | 同一端点返回指纹时，0.11.1 的通用 OpenAI 适配器在 SDK 帧中写入 `null`，Dify 1.20.0 经 daemon 0.6.16 读到空字符串。异步适配器的非流结果和流式末块均保留供应商原值。供应商省略指纹时，两套安装的产品客户端均读到空字符串。 | 透传供应商提供的指纹。插件通过 Session 反向调用模型并合并为非流式结果时，普通及结构化输出都保留收到的最后一个非空指纹，全程缺失则保持 `None`。[供应商到 SDK](../packages/dify-plugin-async/tests/test_http_calls.py) · [反向调用对照](../packages/dify-plugin-async/tests/test_reverse_contract.py) |
-| 响应关闭重试 | 2.17.0 已包含 #1353。首次关闭抛错或被取消时，流式响应上下文可以再次关闭连接，服务端收到 EOF，同池下一次请求成功。[上游 PR](https://github.com/pydantic/httpx2/pull/1353) | 单独运行 `just test -q packages/dify-plugin-async/tests/acceptance/test_response_close.py`，2.16.2 两项均失败，2.17.0 和 v2.17.1 构建的 wheel 两项均通过。 |
+| 重定向 Cookie | 响应 URL 的目录超过 1,024 字节时，HTTPX2 会跳过 Cookie 写入。[上游说明](https://github.com/pydantic/httpx2/releases/tag/v2.17.0) | 接受上游的长度限制。常规测试覆盖普通路径和带长查询参数的重定向。[回归用例](../tests/acceptance/test_redirect_cookie.py) |
+| 模型调用参数 | LongCat 声明 `temperature` 最大为 1。Dify 1.20.0 经 daemon 0.6.16 调用异步插件时，受控供应商实收 `3` 和未声明的嵌套选项。供应商可以接受这次调用，也可以拒绝。 | 取值范围和扩展选项由供应商校验。模型适配器按供应商协议编码请求。HTTP 400、HTTP 200 错误正文和已输出部分文本后的流内错误，都能把供应商的原因带回 Dify 模型客户端。[stdio 回归](../tests/test_model_protocol.py) · [产品验收](../tests/dify/longcat.py) |
+| Tool 运行时的凭据类型 | 发布版向插件提供枚举，官方工具中有 21 处枚举成员比较。 | 异步插件从 `dify_plugin_sdk` 导入 `CredentialType`。三个成员 `API_KEY`、`OAUTH` 和 `UNAUTHORIZED` 的协议值分别为 `api-key`、`oauth2` 和 `unauthorized`，通过 `.value` 可取到原字符串。[Tool 回归](../tests/test_tool_actions.py) |
+| 模型结果中的 `system_fingerprint` | 同一端点返回指纹时，0.11.1 的通用 OpenAI 适配器在 SDK 帧中写入 `null`，Dify 1.20.0 经 daemon 0.6.16 读到空字符串。异步适配器的非流结果和流式末块均保留供应商原值。供应商省略指纹时，两套安装的产品客户端均读到空字符串。 | 透传供应商提供的指纹。插件通过 Session 反向调用模型并合并为非流式结果时，普通及结构化输出都保留收到的最后一个非空指纹，全程缺失则保持 `None`。[供应商到 SDK](../tests/test_http_calls.py) · [反向调用对照](../tests/test_reverse_contract.py) |
+| 响应关闭重试 | 2.17.0 已包含 #1353。首次关闭抛错或被取消时，流式响应上下文可以再次关闭连接，服务端收到 EOF，同池下一次请求成功。[上游 PR](https://github.com/pydantic/httpx2/pull/1353) | 单独运行 `just test -q tests/acceptance/test_response_close.py`，2.16.2 两项均失败，2.17.0 和 v2.17.1 构建的 wheel 两项均通过。 |
 | daemon 依赖文件选择 | #860 仍开放。0.6.16 在无锁的同一测试包上，默认安装实际导入 2.0.0，配置镜像则导入 requirements 固定的 1.0.0。[daemon issue](https://github.com/langgenius/dify-plugin-daemon/issues/860) · [0.6.16 安装器](https://github.com/langgenius/dify-plugin-daemon/blob/0.6.16/internal/core/local_runtime/setup_python_environment.go) | 新包继续提供一致的声明、有效锁与导出的 requirements。 |
 
 三个原配 daemon 在 `pyproject.toml` 和 `requirements.txt` 同时存在时，默认选 pyproject，配置镜像则优先读 requirements，这个选择发生在检查锁之前。
@@ -1173,7 +1200,7 @@ SDK 实现可以与上游修复并行推进。若锁定版本在支持的 TLS �
 异步运行时接受 `Plugin.cancel(session_id)`、反向回包缓冲溢出或输入 EOF 时，保存首次取消原因并立即关闭相应的 Session。
 已经等待回包的调用被唤醒，随后发起的 Session 调用在插件进程内失败。
 插件仍可在 `finally` 关闭文件、HTTP 响应，或直接向供应商释放资源。
-输出通道可写时，只发送一次 `error(CancelledError) → end`。插件捕获取消后返回或继续产出业务值，都以第一次接受的取消结束。清理抛出的普通异常只在运行日志中记录会话 ID 和异常类型。[运行时](../packages/dify-plugin-async/src/dify_plugin_async/plugin.py)
+输出通道可写时，只发送一次 `error(CancelledError) → end`。插件捕获取消后返回或继续产出业务值，都以第一次接受的取消结束。清理抛出的普通异常只在运行日志中记录会话 ID 和异常类型。[运行时](../src/dify_plugin_sdk/plugin.py)
 
 **产品停止与插件取消的时序**
 
@@ -1191,7 +1218,7 @@ Endpoint 从 0.6.14 起会在 HTTP 客户端断开后保留会话至完成或自
 
 修复前，`finally` 可在本地取消后新发 `storage.delete`，无回包时 `TimeoutError` 会覆盖取消原因。将单次回包超时设为 160 ms 后，两个清理操作各约 100 ms 成功，累计约 201 ms。
 插件捕获取消后继续产出业务值时，调用方还可能收到 `stream → end`。
-方案 A 在 SDK 接受取消时关闭会话，正常调用仍使用原来的回包超时。[Session 等待逻辑](../packages/dify-plugin-async/src/dify_plugin_async/session.py) · [同步版输入协议](https://github.com/langgenius/dify-plugin-sdks/blob/v0.11.1/src/dify_plugin/core/entities/plugin/io.py#L10-L16)
+方案 A 在 SDK 接受取消时关闭会话，正常调用仍使用原来的回包超时。[Session 等待逻辑](../src/dify_plugin_sdk/session.py) · [同步版输入协议](https://github.com/langgenius/dify-plugin-sdks/blob/v0.11.1/src/dify_plugin/core/entities/plugin/io.py#L10-L16)
 
 扫描官方插件快照 `008c7891` 中六类插件的 2,598 个生产 Python 文件，50 个文件中共 63 处显式 `finally`，逐处核对未发现直接调用 Dify Session 的实例。这一观察限于公开源码中的显式调用。
 通义 Qwen-Long 在收尾时通过供应商客户端删除上传的文件。企业微信插件确实使用 Dify storage 保存处理中标记，在后续轮询拿到完整结果时删除。[通义文件清理](https://github.com/langgenius/dify-official-plugins/blob/008c7891b6a33e453a5ba53df5157d38825e2c07/models/tongyi/models/llm/qwen_long.py#L90-L115) · [企微轮询](https://github.com/langgenius/dify-official-plugins/blob/008c7891b6a33e453a5ba53df5157d38825e2c07/extensions/wecom_bot/endpoints/wecom_message.py#L241-L265)
@@ -1199,7 +1226,7 @@ Endpoint 从 0.6.14 起会在 HTTP 客户端断开后保留会话至完成或自
 **方案 A 的验收**
 
 用 daemon 0.6.16 默认安装器安装含候选 wheel 的 Tool，独立插件进程执行普通并发调用、取消期间的 storage 清理和捕获取消后继续产出三组场景。
-daemon 在被取消的会话只收到首次取消的 `error` 和 `end`，另一会话正常收到结果。向旧请求补交迟到回包后没有额外输出。[stdio 回归](../packages/dify-plugin-async/tests/test_stdio.py) · [清理与输出回归](../packages/dify-plugin-async/tests/test_connection.py)
+daemon 在被取消的会话只收到首次取消的 `error` 和 `end`，另一会话正常收到结果。向旧请求补交迟到回包后没有额外输出。[stdio 回归](../tests/test_stdio.py) · [清理与输出回归](../tests/test_connection.py)
 同进程自取消也覆盖了输出管道被并行请求占用的情况。已写入管道的首块可以排空，后续业务值被丢弃，终止帧按顺序送达。
 私有插件若在退出时依赖 Dify 删除临时状态，需要由状态所有者安排回收。Python 任务的本地清理遵循协作取消语义。[Python 任务取消](https://docs.python.org/3.12/library/asyncio-task.html#task-cancellation)
 产品点击停止后向特定插件请求传递取消信号的协议见 §8.2 和 §8.3。

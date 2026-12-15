@@ -2,9 +2,8 @@ import json
 import sys
 from importlib.metadata import version
 
-from coverage import Coverage
-
 import dify_plugin
+from coverage import Coverage
 from dify_plugin import DifyPluginEnv, Plugin
 
 if __name__ == "__main__":
