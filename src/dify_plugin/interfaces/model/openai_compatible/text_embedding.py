@@ -25,7 +25,11 @@ from dify_plugin.entities.model.text_embedding import (
 from dify_plugin.errors.model import (
     CredentialsValidateFailedError,
 )
-from dify_plugin.interfaces.model.openai_compatible.common import _CommonOaiApiCompat
+from dify_plugin.interfaces.model.openai_compatible.common import (
+    _CommonOaiApiCompat,
+    credentials_validation_error_message,
+    describe_upstream_http_error,
+)
 from dify_plugin.interfaces.model.text_embedding_model import TextEmbeddingModel
 
 
@@ -73,13 +77,16 @@ def _validate_embedding_batch(
 
 def _validate_credentials_response(response: requests.Response) -> None:
     if response.status_code != HTTPStatus.OK:
-        msg = f"Credentials validation failed with status code {response.status_code}"
+        msg = f"Credentials validation failed: {describe_upstream_http_error(response)}"
         raise CredentialsValidateFailedError(msg)
 
     try:
         json_result = response.json()
     except json.JSONDecodeError as e:
-        msg = "Credentials validation failed: JSON decode error"
+        msg = (
+            "Credentials validation failed: "
+            "the endpoint did not return a valid JSON response"
+        )
         raise CredentialsValidateFailedError(msg) from e
     except CredentialsValidateFailedError:
         raise
@@ -272,14 +279,18 @@ class OAICompatEmbeddingModel(_CommonOaiApiCompat, TextEmbeddingModel):
         except CredentialsValidateFailedError:
             raise
         except Exception as ex:
-            raise CredentialsValidateFailedError(str(ex)) from ex
+            raise CredentialsValidateFailedError(
+                credentials_validation_error_message(ex)
+            ) from ex
 
         try:
             _validate_credentials_response(response)
         except CredentialsValidateFailedError:
             raise
         except Exception as ex:
-            raise CredentialsValidateFailedError(str(ex)) from ex
+            raise CredentialsValidateFailedError(
+                credentials_validation_error_message(ex)
+            ) from ex
         finally:
             with suppress(Exception):
                 response.close()

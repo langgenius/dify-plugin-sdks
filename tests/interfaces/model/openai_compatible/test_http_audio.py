@@ -203,7 +203,9 @@ def test_tts_http_failure_closes_the_response(
     validate: bool,
 ) -> None:
     responses, _ready = http_responses
-    server = http_server([Response(status=401, body=b"invalid API key")])
+    server = http_server([
+        Response(status=401, body=b'{"error":{"message":"invalid API key"}}')
+    ])
     model = OAICompatText2SpeechModel([])
     credentials = {"endpoint_url": server.url}
     if validate:

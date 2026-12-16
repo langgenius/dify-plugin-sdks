@@ -11,6 +11,10 @@ from dify_plugin.errors.model import (
     InvokeError,
     InvokeServerUnavailableError,
 )
+from dify_plugin.interfaces.model.openai_compatible.common import (
+    credentials_validation_error_message,
+    describe_upstream_http_error,
+)
 from dify_plugin.interfaces.model.rerank_model import RerankModel
 
 
@@ -86,7 +90,9 @@ class OAICompatRerankModel(RerankModel):
             )
             response.raise_for_status()
         except HTTPError as e:
-            raise InvokeServerUnavailableError(str(e)) from e
+            raise InvokeServerUnavailableError(
+                describe_upstream_http_error(response)
+            ) from e
 
         results = response.json()
         rerank_documents = []
@@ -149,7 +155,9 @@ class OAICompatRerankModel(RerankModel):
                 score_threshold=0.8,
             )
         except Exception as ex:
-            raise CredentialsValidateFailedError(str(ex)) from ex
+            raise CredentialsValidateFailedError(
+                credentials_validation_error_message(ex)
+            ) from ex
 
     def get_customizable_model_schema(
         self, model: str, credentials: dict

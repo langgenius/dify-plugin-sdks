@@ -48,7 +48,11 @@ from dify_plugin.entities.model.message import (
 )
 from dify_plugin.errors.model import CredentialsValidateFailedError, InvokeError
 from dify_plugin.interfaces.model.large_language_model import LargeLanguageModel
-from dify_plugin.interfaces.model.openai_compatible.common import _CommonOaiApiCompat
+from dify_plugin.interfaces.model.openai_compatible.common import (
+    _CommonOaiApiCompat,
+    credentials_validation_error_message,
+    describe_upstream_http_error,
+)
 
 logger = logging.getLogger(__name__)
 EMPTY_STRING = ""
@@ -208,10 +212,7 @@ def _validate_credentials_response(
     completion_type: LLMMode,
 ) -> None:
     if response.status_code != HTTPStatus.OK:
-        msg = (
-            "Credentials validation failed with status code "
-            f"{response.status_code} and response body {response.text}"
-        )
+        msg = f"Credentials validation failed: {describe_upstream_http_error(response)}"
         raise CredentialsValidateFailedError(msg)
 
     if stream:
@@ -221,12 +222,16 @@ def _validate_credentials_response(
         json_result = response.json()
     except json.JSONDecodeError:
         msg = (
-            "Credentials validation failed: JSON decode error, "
-            f"response body {response.text}"
+            "Credentials validation failed: "
+            "the endpoint did not return a valid JSON response"
         )
         raise CredentialsValidateFailedError(msg) from None
     except CredentialsValidateFailedError:
         raise
+
+    if not isinstance(json_result, dict):
+        msg = "Credentials validation failed: the endpoint did not return a JSON object"
+        raise CredentialsValidateFailedError(msg)
 
     expected_object = (
         "chat.completion" if completion_type is LLMMode.CHAT else "text_completion"
@@ -237,7 +242,7 @@ def _validate_credentials_response(
     if "object" not in json_result or json_result["object"] != expected_object:
         msg = (
             "Credentials validation failed: invalid response object, "
-            f"must be '{expected_object}', response body {response.text}"
+            f"must be '{expected_object}'"
         )
         raise CredentialsValidateFailedError(msg)
 
@@ -384,7 +389,7 @@ class OAICompatLargeLanguageModel(_CommonOaiApiCompat, LargeLanguageModel):
         except CredentialsValidateFailedError:
             raise
         except Exception as ex:
-            msg = f"An error occurred during credentials validation: {ex!s}"
+            msg = credentials_validation_error_message(ex)
             raise CredentialsValidateFailedError(msg) from ex
 
         try:
@@ -392,13 +397,7 @@ class OAICompatLargeLanguageModel(_CommonOaiApiCompat, LargeLanguageModel):
         except CredentialsValidateFailedError:
             raise
         except Exception as ex:
-            if response:
-                msg = (
-                    "An error occurred during credentials validation: "
-                    f"{ex!s}, response body {response.text}"
-                )
-                raise CredentialsValidateFailedError(msg) from ex
-            msg = f"An error occurred during credentials validation: {ex!s}"
+            msg = credentials_validation_error_message(ex)
             raise CredentialsValidateFailedError(msg) from ex
         finally:
             with suppress(Exception):
