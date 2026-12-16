@@ -8,7 +8,11 @@ from dify_plugin.errors.model import (
     CredentialsValidateFailedError,
     InvokeBadRequestError,
 )
-from dify_plugin.interfaces.model.openai_compatible.common import _CommonOaiApiCompat
+from dify_plugin.interfaces.model.openai_compatible.common import (
+    _CommonOaiApiCompat,
+    credentials_validation_error_message,
+    describe_upstream_http_error,
+)
 from dify_plugin.interfaces.model.speech2text_model import Speech2TextModel
 
 
@@ -59,7 +63,7 @@ class OAICompatSpeech2TextModel(_CommonOaiApiCompat, Speech2TextModel):
         )
 
         if response.status_code != HTTPStatus.OK:
-            raise InvokeBadRequestError(response.text)
+            raise InvokeBadRequestError(describe_upstream_http_error(response))
         response_data = response.json()
         return response_data["text"]
 
@@ -79,4 +83,6 @@ class OAICompatSpeech2TextModel(_CommonOaiApiCompat, Speech2TextModel):
             with pathlib.Path(audio_file_path).open("rb") as audio_file:
                 self._invoke(model, credentials, audio_file)
         except Exception as ex:
-            raise CredentialsValidateFailedError(str(ex)) from ex
+            raise CredentialsValidateFailedError(
+                credentials_validation_error_message(ex)
+            ) from ex
