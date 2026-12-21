@@ -39,6 +39,14 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for setup details, integration test requi
 
 See [langgenius/dify-official-plugins](https://github.com/langgenius/dify-official-plugins) for production plugin implementations published and used by Dify.
 
+## French plugin translations
+
+Use `fr_FR` in plugin YAML and `fr_fr` in Python, for example `I18nObject(en_us="City", fr_fr="Ville")`.
+English (`en_US`) is required and supplies the fallback when the French translation is missing, null, or empty.
+The SDK now validates existing `fr_FR` values when loading a plugin.
+Quote labels such as `"On"` and `"2026"` in YAML so they load as strings.
+Unquoted, these values become a boolean and an integer, which prevents the plugin from loading.
+
 ## Online Drive Downloads
 
 Starting in SDK 0.11.1, online-drive downloads larger than 3 MiB use 8 KiB `blob_chunk` messages to avoid oversized Base64 response lines.

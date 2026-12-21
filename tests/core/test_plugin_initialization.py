@@ -48,7 +48,11 @@ def test_remote_initialization_sends_all_declarations_before_assets(
     ]
     assert messages[0]["data"]["name"] == "contract_plugin"
     assert messages[1]["data"][0]["identity"]["name"] == "contract"
-    assert messages[1]["data"][0]["tools"][0]["has_runtime_parameters"] is True
+    tool = messages[1]["data"][0]["tools"][0]
+    assert tool["has_runtime_parameters"] is True
+    parameter = tool["parameters"][0]
+    assert parameter["label"]["fr_FR"] == "Texte"
+    assert parameter["human_description"]["fr_FR"] == "Texte à renvoyer."
     assert messages[2]["data"][0]["provider"] == "contract_models"
     assert messages[3]["data"][0]["endpoints"][0]["path"] == "/echo/<item>"
     assert messages[4]["data"][0]["identity"]["name"] == "contract_agents"

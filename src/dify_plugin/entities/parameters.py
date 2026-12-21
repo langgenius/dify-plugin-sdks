@@ -35,14 +35,8 @@ class I18nObject(BaseModel):
             self.fr_fr = self.en_us
         return self
 
-    def to_dict(self) -> dict:
-        return {
-            "zh_Hans": self.zh_hans,
-            "en_US": self.en_us,
-            "pt_BR": self.pt_br,
-            "ja_JP": self.ja_jp,
-            "fr_FR": self.fr_fr,
-        }
+    def to_dict(self) -> dict[str, str | None]:
+        return self.model_dump()
 
 
 @docs(
