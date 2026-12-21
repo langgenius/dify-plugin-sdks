@@ -16,6 +16,14 @@ python -m pip install dify-plugin
 The package name is `dify-plugin`; Python imports use `dify_plugin`.
 For a new plugin, use the [Dify Plugin CLI](https://docs.dify.ai/en/develop-plugin/getting-started/cli) to generate the project, then follow the guide to configure, run, and package it.
 
+## French plugin translations
+
+Use `fr_FR` in plugin YAML and `fr_fr` in Python, for example `I18nObject(en_us="City", fr_fr="Ville")`.
+English (`en_US`) is required and supplies the fallback when the French translation is missing, null, or empty.
+The SDK now validates existing `fr_FR` values when loading a plugin.
+Quote labels such as `"On"` and `"2026"` in YAML so they load as strings.
+Unquoted, these values become a boolean and an integer, which prevents the plugin from loading.
+
 ## Development
 
 Install [uv](https://docs.astral.sh/uv/) and [just](https://github.com/casey/just).
@@ -38,14 +46,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for setup details, integration test requi
 ## Production Plugin Examples
 
 See [langgenius/dify-official-plugins](https://github.com/langgenius/dify-official-plugins) for production plugin implementations published and used by Dify.
-
-## French plugin translations
-
-Use `fr_FR` in plugin YAML and `fr_fr` in Python, for example `I18nObject(en_us="City", fr_fr="Ville")`.
-English (`en_US`) is required and supplies the fallback when the French translation is missing, null, or empty.
-The SDK now validates existing `fr_FR` values when loading a plugin.
-Quote labels such as `"On"` and `"2026"` in YAML so they load as strings.
-Unquoted, these values become a boolean and an integer, which prevents the plugin from loading.
 
 ## Online Drive Downloads
 
