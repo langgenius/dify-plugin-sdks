@@ -16,14 +16,6 @@ python -m pip install dify-plugin
 The package name is `dify-plugin`; Python imports use `dify_plugin`.
 For a new plugin, use the [Dify Plugin CLI](https://docs.dify.ai/en/develop-plugin/getting-started/cli) to generate the project, then follow the guide to configure, run, and package it.
 
-## French plugin translations
-
-Use `fr_FR` in plugin YAML and `fr_fr` in Python, for example `I18nObject(en_us="City", fr_fr="Ville")`.
-English (`en_US`) is required and supplies the fallback when the French translation is missing, null, or empty.
-The SDK now validates existing `fr_FR` values when loading a plugin.
-Quote labels such as `"On"` and `"2026"` in YAML so they load as strings.
-Unquoted, these values become a boolean and an integer, which prevents the plugin from loading.
-
 ## Development
 
 Install [uv](https://docs.astral.sh/uv/) and [just](https://github.com/casey/just).
@@ -47,7 +39,22 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for setup details, integration test requi
 
 See [langgenius/dify-official-plugins](https://github.com/langgenius/dify-official-plugins) for production plugin implementations published and used by Dify.
 
-## Serverless request timeouts
+## Upgrading to SDK 0.11.2
+
+SDK 0.11.2 requires `httpx>=0.29.0`.
+If your plugin pins HTTPX to 0.28.x or requires `httpx<0.29`, update that constraint before upgrading.
+Check any pins on `pydantic>=2.14.4`, `pydantic-settings>=2.16.4`, `PyYAML>=6.0.5`, and `packaging>=26.4` as well.
+Refresh the plugin's lockfile, test the plugin, and rebuild and publish the package to deliver the update.
+
+### Endpoint disconnects
+
+[Plugin daemon 0.6.20](https://github.com/langgenius/dify-plugin-daemon/releases/tag/0.6.20) supports the optional `on_client_disconnect` field in endpoint YAML.
+Use `cancel` for a stream that should stop when the client disconnects, or `continue` for a webhook that must finish processing.
+Omit the field to use the daemon's default behavior.
+The daemon applies a declared policy only when the method and path match a single unambiguous static route.
+Operator overrides take precedence.
+
+### Serverless request timeouts
 
 `MAX_REQUEST_TIMEOUT` limits how long the SDK waits for the next response chunk (300 seconds by default).
 Time spent delivering a chunk to a slow reader does not count toward this idle timeout.
@@ -57,7 +64,17 @@ On timeout the SDK stops the cooperative plugin task and sends a session error (
 Treat any output received before that error as incomplete.
 
 Malformed HTTP responses to backwards invocations raise `BackwardsInvocationError` with the HTTP status code and omit the raw body.
-Plugins can still catch `SessionNotFoundError` for a structured session lookup failure.
+When the daemon reports `SessionNotFound`, the SDK raises `SessionNotFoundError`, a subclass of `BackwardsInvocationError`.
+Import both exceptions from `dify_plugin.errors`.
+
+### French plugin translations
+
+Use `fr_FR` in plugin YAML and `fr_fr` in Python, for example `I18nObject(en_us="City", fr_fr="Ville")`.
+English (`en_US`) is required and supplies the fallback when the French translation is missing, null, or empty.
+The SDK now validates existing `fr_FR` values when loading a plugin.
+Quote labels such as `"On"` and `"2026"` in YAML so they load as strings.
+Unquoted, these values become a boolean and an integer, which prevents the plugin from loading.
+Displaying French labels also requires [support in the plugin daemon and Dify](https://github.com/langgenius/dify-plugin-daemon/issues/866).
 
 ## Online Drive Downloads
 
@@ -146,7 +163,7 @@ Review the [release notes](https://github.com/langgenius/dify-plugin-sdks/releas
 ### For SDK Users
 
 Constrain your SDK dependency to the minor version you have tested while allowing patch updates.
-For example, `dify-plugin~=0.10.2` allows patches in the 0.10 series.
+For example, `dify-plugin~=0.11.2` allows patches in the 0.11 series starting at 0.11.2.
 Review and test a new minor release before updating the constraint.
 
 ## Manifest Version Reference
