@@ -1,11 +1,6 @@
 # SDK compatibility
 
-## Choosing an SDK version
-
-The SDK uses `MAJOR.MINOR.PATCH` versions for incompatible API changes, new features, and bug fixes.
-Before 1.0, minor releases can also introduce breaking changes.
-Use `dify-plugin~=0.11.2` to accept patches in the 0.11 series starting at 0.11.2.
-Check the [release notes](https://github.com/langgenius/dify-plugin-sdks/releases) and test your plugin before changing minor versions.
+See the [SDK version policy](https://github.com/langgenius/dify-plugin-sdks#version-management) and [manifest compatibility tables](https://github.com/langgenius/dify-plugin-sdks#manifest-version-reference) to choose the SDK and minimum Dify versions for your plugin.
 
 ## Upgrading to 0.11.2
 
@@ -62,39 +57,6 @@ Rebuild and publish the affected plugins to deliver the fix.
 
 Starting in SDK 0.11.1, the top-level `version` in `manifest.yaml` accepts PEP 440 versions and daemon-compatible versions such as `0.3.7-fix1`.
 Dify deployments also need [Dify #46036](https://github.com/langgenius/dify/pull/46036) to accept these suffixes.
-
-## Manifest versions
-
-The [manifest](schema.md#manifest) records the plugin release in `version`.
-Choose the compatibility fields separately from the plugin release and SDK dependency.
-
-- `meta.version` selects the manifest schema.
-  Use `0.0.2` for plugins that accept `mcp` tools.
-  The initial schema is `0.0.1`.
-- `meta.minimum_dify_version` specifies the earliest Dify release the plugin supports.
-  Test the plugin against that release.
-
-### Feature requirements
-
-| Minimum Dify Version | SDK Version | Description |
-| --- | --- | --- |
-| 1.2.0 | 0.2.0 | Fetch application information. |
-| 1.4.0 | 0.0.1-beta.49 | LLM multimodal output. |
-| 1.4.0 | 0.3.1 | OAuth authorization URL and credential retrieval. |
-| 1.5.1 | 0.4.0 | `dynamic-select` parameters. |
-| 1.5.1 | 0.4.0 | LLM structured output. |
-| 1.6.0 | 0.4.1 | `icon_dark` field in the manifest. |
-| 1.7.0 | 0.4.2 | Tool OAuth. |
-| 1.8.1 | 0.4.4 | Filename in `MultiModalPromptMessageContent`. |
-| 1.9.0 | 0.5.0 | Datasource plugins. |
-| 1.10.0 | 0.6.0 | Trigger plugins. |
-| 1.11.0 | 0.7.0 | Multimodal reranking and embeddings. |
-| 1.14.0 | 0.8.1 | Dependency and project structure cleanup. |
-| 1.14.2 | 0.9.0 | LLM polling invocations. |
-| 1.16.0 | 0.10.0 | Read `app_id` through `get_current_session()` during app LLM invocations. |
-| 1.16.1 | 0.10.0 | `multiple: true` for tool `select` and `dynamic-select` parameters. Requires plugin daemon 0.5.0 or later. |
-| Pending | 0.11.0 | Tool parameter `reset_on_change` declarations. Requires plugin daemon 0.6.11 or later and the pending [Dify integration](https://github.com/langgenius/dify/pull/43040). |
-| Pending | 0.11.0 | Optional `OnlineDriveFile.remote_metadata`. Requires plugin daemon 0.6.11 or later, with Dify browse and change-detection support still pending. |
 
 ## Model plugins
 
