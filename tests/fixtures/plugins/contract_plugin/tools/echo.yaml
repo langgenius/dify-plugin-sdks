@@ -13,8 +13,10 @@ parameters:
     required: true
     label:
       en_US: Message
+      fr_FR: Texte
     human_description:
       en_US: Message to return.
+      fr_FR: Texte à renvoyer.
     llm_description: Message to return.
     form: llm
   - name: wait_for_peer
