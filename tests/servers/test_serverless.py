@@ -22,6 +22,7 @@ from dify_plugin.core.entities.plugin.io import PluginInStreamEvent
 from dify_plugin.core.server.__base.request_reader import RequestReader
 from dify_plugin.core.server.__base.response_writer import ResponseWriter
 from dify_plugin.core.server.serverless import request_reader as serverless_module
+from dify_plugin.core.server.serverless import response_writer as writer_module
 from dify_plugin.core.server.serverless.request_reader import ServerlessRequestReader
 from tests.servers.helpers import CallbackIOServer
 
@@ -483,7 +484,68 @@ def test_idle_timeout_resets_after_each_response(
         worker.kill()
 
 
-def test_idle_timeout_preserves_partial_result_and_ends_silently(
+@pytest.mark.parametrize("total", [None, 0.05])
+def test_slow_reader_keeps_completed_response(
+    reader: ServerlessRequestReader, total: float | None
+) -> None:
+    reader.max_single_connection_lifetime = 0.02
+    reader.max_total_connection_lifetime = total
+    response = handle_request(reader)
+    writer = reader.request_queue.get_nowait().writer
+    writer.write("first")
+    stream = iter(response.response)
+    assert next(stream) == "first"
+    writer.write("second")
+    writer.session_message("session", writer.stream_end_object())
+    writer.done()
+
+    gevent.sleep(0.1)
+    second, end = stream
+    assert second == "second"
+    assert json.loads(end)["data"]["type"] == "end"
+
+
+def assert_timeout(frames: list[str], error_type: str) -> None:
+    error, end = [json.loads(frame) for frame in frames]
+    assert error["event"] == end["event"] == "session"
+    assert error["session_id"] == end["session_id"] == "session"
+    assert error["data"]["type"] == "error"
+    assert error["data"]["data"]["error_type"] == error_type
+    assert error["data"]["data"]["message"]
+    assert end["data"]["type"] == "end"
+
+
+def test_late_completion_cannot_beat_the_total_timeout(
+    reader: ServerlessRequestReader, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 10.0
+    monkeypatch.setattr(writer_module, "time", SimpleNamespace(monotonic=lambda: now))
+    reader.max_total_connection_lifetime = 1
+    response = handle_request(reader)
+    writer = reader.request_queue.get_nowait().writer
+
+    # The producer finishes before the event loop can run the timer callback.
+    now += 2
+    writer.write("late")
+    writer.done()
+    assert_timeout(list(response.response), "RequestTotalTimeout")
+
+
+def test_expired_request_never_starts_in_the_worker(
+    reader: ServerlessRequestReader, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 10.0
+    monkeypatch.setattr(writer_module, "time", SimpleNamespace(monotonic=lambda: now))
+    reader.max_total_connection_lifetime = 1
+    response = handle_request(reader)
+    writer = reader.request_queue.get_nowait().writer
+
+    now += 2
+    writer.execute(lambda: pytest.fail("expired request was dispatched"))
+    assert_timeout(list(response.response), "RequestTotalTimeout")
+
+
+def test_idle_timeout_reports_failure_after_partial_result(
     reader: ServerlessRequestReader,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -494,10 +556,9 @@ def test_idle_timeout_preserves_partial_result_and_ends_silently(
         "session", plugin_in.writer.stream_object({"text": "partial"})
     )
 
-    messages = [json.loads(frame)["data"] for frame in response.response]
-
-    assert [message["type"] for message in messages] == ["stream"]
-    assert messages[0]["data"] == {"text": "partial"}
+    first, *terminal = response.response
+    assert json.loads(first)["data"] == {"type": "stream", "data": {"text": "partial"}}
+    assert_timeout(terminal, "RequestIdleTimeout")
     assert plugin_in.writer.closed
     assert plugin_in.writer.q.empty()
     assert "idle_timeout" in caplog.text
@@ -509,9 +570,7 @@ def test_total_timeout_cancels_producer_with_heartbeats_still_queued(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     now = 10.0
-    monkeypatch.setattr(
-        serverless_module, "time", SimpleNamespace(monotonic=lambda: now)
-    )
+    monkeypatch.setattr(writer_module, "time", SimpleNamespace(monotonic=lambda: now))
     reader.max_total_connection_lifetime = 2
     response = handle_request(reader)
     writer = reader.request_queue.get_nowait().writer
@@ -534,7 +593,7 @@ def test_total_timeout_cancels_producer_with_heartbeats_still_queued(
             now += 0.25
             gevent.sleep(0)
         assert not writer.q.empty()
-        assert next(stream, None) is None
+        assert_timeout(list(stream), "RequestTotalTimeout")
         assert writer.closed
         assert writer.q.empty()
         assert "total_timeout" in caplog.text
@@ -553,9 +612,7 @@ def test_total_timeout_bounds_queue_wait_and_drops_late_chunks(
     late_chunk: bool,
 ) -> None:
     now = 10.0
-    monkeypatch.setattr(
-        serverless_module, "time", SimpleNamespace(monotonic=lambda: now)
-    )
+    monkeypatch.setattr(writer_module, "time", SimpleNamespace(monotonic=lambda: now))
     reader.max_single_connection_lifetime = 5
     reader.max_total_connection_lifetime = 1
 
@@ -575,8 +632,35 @@ def test_total_timeout_bounds_queue_wait_and_drops_late_chunks(
         assert next(stream) == "first"
         now += 0.75
         queue.return_value.get.side_effect = get
-        assert list(stream) == []
+        assert_timeout(list(stream), "RequestTotalTimeout")
         assert reader.request_queue.get_nowait().writer.closed
+
+
+def test_total_timeout_stops_producer_while_reader_is_paused(
+    reader: ServerlessRequestReader,
+) -> None:
+    reader.max_total_connection_lifetime = 0.1
+    response = handle_request(reader)
+    writer = reader.request_queue.get_nowait().writer
+    finalized = Event()
+
+    def produce() -> None:
+        try:
+            writer.write("first")
+            gevent.sleep(10)
+        finally:
+            finalized.set()
+
+    worker = gevent.spawn(writer.execute, produce)
+    try:
+        stream = iter(response.response)
+        assert next(stream) == "first"
+        assert finalized.wait(timeout=1)
+        worker.get(timeout=1)
+        assert_timeout(list(stream), "RequestTotalTimeout")
+    finally:
+        response.close()
+        worker.kill()
 
 
 def test_wsgi_response_close_stops_producer_buffering(
