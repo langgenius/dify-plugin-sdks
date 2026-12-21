@@ -43,6 +43,7 @@ docs_dir: docs
 
 nav:
   - Schema Documentation: schema.md
+  - Compatibility: compatibility.md
 
 plugins:
   - search
