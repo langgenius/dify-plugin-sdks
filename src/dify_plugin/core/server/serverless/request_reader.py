@@ -27,10 +27,12 @@ class ServerlessRequestReader(RequestReader):
         host: str = "0.0.0.0",  # ruff:ignore[hardcoded-bind-all-interfaces]
         port: int = 8080,
         worker_class: str = "gevent",
+        *,
         workers: int = 5,
         worker_connections: int = 1000,
         threads: int = 5,
         max_single_connection_lifetime: int = 300,
+        max_total_connection_lifetime: int | None = None,
     ) -> None:
         """
         Initialize the ServerlessStream and wait for jobs
@@ -44,6 +46,7 @@ class ServerlessRequestReader(RequestReader):
         self.threads = threads
         self.worker_connections = worker_connections
         self.max_single_connection_lifetime = max_single_connection_lifetime
+        self.max_total_connection_lifetime = max_total_connection_lifetime
         self.request_queue = Queue[PluginInStream | None]()
         self._shutdown = threading.Event()
         self._http_server: BaseWSGIServer | None = None
@@ -89,23 +92,40 @@ class ServerlessRequestReader(RequestReader):
         def generate() -> Generator[str, None, None]:
             try:
                 yield ""
-                refresh_time = time.time()
+                request_started_at = time.monotonic()
+                last_response_time = request_started_at
+                total_deadline = (
+                    request_started_at + self.max_total_connection_lifetime
+                    if self.max_total_connection_lifetime is not None
+                    else float("inf")
+                )
                 while True:
+                    now = time.monotonic()
+                    remaining_total = total_deadline - now
+                    if remaining_total <= 0:
+                        break
+                    remaining_idle = self.max_single_connection_lifetime - (
+                        now - last_response_time
+                    )
+                    if remaining_idle <= 0:
+                        logger.warning("Serverless request ended due to idle_timeout")
+                        return
+
                     try:
-                        response = queue.get(timeout=1)
+                        response = queue.get(
+                            timeout=min(1.0, remaining_idle, remaining_total)
+                        )
                     except Empty:
-                        if (
-                            time.time() - refresh_time
-                            > self.max_single_connection_lifetime
-                        ):
-                            return
                         continue
 
                     if response is None:
                         return
 
-                    refresh_time = time.time()
+                    last_response_time = time.monotonic()
+                    if last_response_time >= total_deadline:
+                        break
                     yield response
+                logger.warning("Serverless request ended due to total_timeout")
             finally:
                 writer.close()
 

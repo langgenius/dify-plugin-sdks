@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field, field_validator
 
 from dify_plugin.core.documentation.schema_doc import docs
@@ -25,6 +27,12 @@ class EndpointConfiguration(BaseModel):
     method: str
     hidden: bool = Field(
         default=False, description="Whether to hide this endpoint in the UI"
+    )
+    on_client_disconnect: Literal["continue", "cancel"] | None = Field(
+        default=None,
+        exclude_if=lambda policy: policy is None,
+        description="Whether the daemon should continue or cancel the request "
+        "when the client disconnects. Omit to use the daemon default.",
     )
     extra: EndpointConfigurationExtra
 

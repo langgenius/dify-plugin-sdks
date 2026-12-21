@@ -12,7 +12,15 @@ class InstallMethod(Enum):
 
 class DifyPluginEnv(BaseSettings):
     MAX_REQUEST_TIMEOUT: int = Field(
-        default=300, description="Maximum request timeout in seconds"
+        default=300,
+        description="Request timeout in seconds. In serverless mode, each "
+        "response chunk resets this idle timeout.",
+    )
+    MAX_REQUEST_TOTAL_TIMEOUT: int | None = Field(
+        default=None,
+        gt=0,
+        description="Maximum total duration of a serverless request in seconds, "
+        "including time spent streaming responses. Disabled by default.",
     )
     MAX_INVOCATION_TIMEOUT: int = Field(
         default=250,

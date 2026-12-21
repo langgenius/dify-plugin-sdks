@@ -225,6 +225,7 @@ class Plugin(IOServer, Router):
             worker_connections=config.SERVERLESS_WORKER_CONNECTIONS,
             threads=config.SERVERLESS_THREADS,
             max_single_connection_lifetime=config.MAX_REQUEST_TIMEOUT,
+            max_total_connection_lifetime=config.MAX_REQUEST_TOTAL_TIMEOUT,
         )
         serverless.launch()
 
