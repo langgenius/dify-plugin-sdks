@@ -2,7 +2,6 @@ import logging
 import socket
 import sys
 import threading
-import time
 from collections.abc import Generator
 from queue import Empty, Queue
 
@@ -68,10 +67,10 @@ class ServerlessRequestReader(RequestReader):
             server.shutdown()
 
     def handler(self) -> tuple[Generator[str, None, None], int] | tuple[str, int]:
+        queue: Queue[str | None] = Queue()
+        writer = ServerlessResponseWriter(queue)
         try:
-            queue: Queue[str | None] = Queue()
             data = request.get_json()
-            writer = ServerlessResponseWriter(queue)
             plugin_in = PluginInStream(
                 event=PluginInStreamEvent.value_of(data["event"]),
                 session_id=data["session_id"],
@@ -84,50 +83,54 @@ class ServerlessRequestReader(RequestReader):
                 reader=self,
                 writer=writer,
             )
+            if self.max_total_connection_lifetime is not None:
+                writer.start_timeout(self.max_total_connection_lifetime)
             self.request_queue.put(plugin_in)
         except Exception:
+            writer.close()
             logger.exception("Failed to accept serverless request")
             return "Internal Server Error", 500
 
         def generate() -> Generator[str, None, None]:
             try:
                 yield ""
-                request_started_at = time.monotonic()
-                last_response_time = request_started_at
-                total_deadline = (
-                    request_started_at + self.max_total_connection_lifetime
-                    if self.max_total_connection_lifetime is not None
-                    else float("inf")
-                )
                 while True:
-                    now = time.monotonic()
-                    remaining_total = total_deadline - now
-                    if remaining_total <= 0:
-                        break
-                    remaining_idle = self.max_single_connection_lifetime - (
-                        now - last_response_time
+                    # Only waiting for a new chunk counts as idle time.
+                    wait = min(
+                        self.max_single_connection_lifetime, writer.remaining_time()
                     )
-                    if remaining_idle <= 0:
-                        logger.warning("Serverless request ended due to idle_timeout")
-                        return
-
                     try:
-                        response = queue.get(
-                            timeout=min(1.0, remaining_idle, remaining_total)
-                        )
+                        response = queue.get(timeout=max(0, wait))
                     except Empty:
-                        continue
+                        break
 
+                    if writer.remaining_time() == 0:
+                        break
                     if response is None:
                         return
-
-                    last_response_time = time.monotonic()
-                    if last_response_time >= total_deadline:
-                        break
                     yield response
-                logger.warning("Serverless request ended due to total_timeout")
             finally:
                 writer.close()
+
+            if writer.remaining_time() == 0:
+                logger.warning("Serverless request ended due to total_timeout")
+                error_type = "RequestTotalTimeout"
+                message = "Serverless request exceeded its total timeout"
+            else:
+                logger.warning("Serverless request ended due to idle_timeout")
+                error_type = "RequestIdleTimeout"
+                message = "Serverless request exceeded its idle timeout"
+            # The daemon treats EOF after partial output as successful completion.
+            yield writer.session_message_text(
+                plugin_in.session_id,
+                writer.stream_error_object({
+                    "error_type": error_type,
+                    "message": message,
+                }),
+            )
+            yield writer.session_message_text(
+                plugin_in.session_id, writer.stream_end_object()
+            )
 
         response = generate()
         # Arm cleanup before Flask receives the response iterator.

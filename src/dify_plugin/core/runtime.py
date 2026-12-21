@@ -283,11 +283,10 @@ def _http_response_events(
             continue
         try:
             frame = _http_frame.validate_json(line)
-        except ValidationError as exc:
-            if response.is_success:
-                raise
-            msg = f"Backwards invocation failed (HTTP {status_code}): {line[:256]}"
-            raise BackwardsInvocationError(msg, status_code=status_code) from exc
+        except ValidationError:
+            # ValidationError includes the untrusted input in its traceback.
+            msg = f"Backwards invocation failed (HTTP {status_code}): invalid response"
+            raise BackwardsInvocationError(msg, status_code=status_code) from None
 
         if isinstance(frame, _HTTPBackwardsError):
             raise _invocation_error(frame.message, frame.data, status_code)

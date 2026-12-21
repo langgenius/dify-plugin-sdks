@@ -39,6 +39,18 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for setup details, integration test requi
 
 See [langgenius/dify-official-plugins](https://github.com/langgenius/dify-official-plugins) for production plugin implementations published and used by Dify.
 
+## Serverless request timeouts
+
+`MAX_REQUEST_TIMEOUT` limits how long the SDK waits for the next response chunk (300 seconds by default).
+Time spent delivering a chunk to a slow reader does not count toward this idle timeout.
+`MAX_REQUEST_TOTAL_TIMEOUT` optionally limits the entire request in seconds, including time spent streaming.
+It is disabled by default and accepts positive integers.
+On timeout the SDK stops the cooperative plugin task and sends a session error (`RequestIdleTimeout` or `RequestTotalTimeout`) before the end message.
+Treat any output received before that error as incomplete.
+
+Malformed HTTP responses to backwards invocations raise `BackwardsInvocationError` with the HTTP status code and omit the raw body.
+Plugins can still catch `SessionNotFoundError` for a structured session lookup failure.
+
 ## Online Drive Downloads
 
 Starting in SDK 0.11.1, online-drive downloads larger than 3 MiB use 8 KiB `blob_chunk` messages to avoid oversized Base64 response lines.

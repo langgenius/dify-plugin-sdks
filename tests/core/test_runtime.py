@@ -1,4 +1,5 @@
 import json
+import traceback
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -452,7 +453,7 @@ def test_http_stream_is_closed_on_every_exit(
             with pytest.raises(Exception, match="permission denied"):
                 next(stream)
         elif ending == "invalid-json":
-            with pytest.raises(ValidationError, match="Invalid JSON"):
+            with pytest.raises(BackwardsInvocationError, match="HTTP 200"):
                 next(stream)
         elif ending == "eof":
             assert list(stream) == []
@@ -580,23 +581,23 @@ def test_http_error_events_preserve_daemon_details(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("status", "body", "summary"),
+    ("status", "body"),
     [
-        (400, b"bad request", "bad request"),
-        (401, b"", "empty body"),
-        (429, b"\n\n", "empty body"),
-        (500, b'{"message":"internal error"}', "internal error"),
-        (502, b"<html>Bad Gateway</html>" + b"x" * 1000, "Bad Gateway"),
-        (504, b"\nGateway Timeout", "Gateway Timeout"),
+        (200, b"private-detail"),
+        (400, b"bad request private-detail"),
+        (401, b""),
+        (429, b"\n\n"),
+        (500, b'{"message":"private-detail"}'),
+        (502, b"<html>private-detail</html>" + b"x" * 1000),
+        (504, b"\nprivate-detail"),
     ],
 )
-def test_http_failure_without_daemon_event_reports_status_and_summary(
+def test_http_failure_without_daemon_event_omits_response_body(
     session: Session,
     invocation: BackwardsInvocation[Result],
     http_server: Callable[[list[Response]], TestHTTPServer],
     status: int,
     body: bytes,
-    summary: str,
 ) -> None:
     session.install_method = InstallMethod.Serverless
     session.dify_plugin_daemon_url = http_server([
@@ -606,8 +607,7 @@ def test_http_failure_without_daemon_event_reports_status_and_summary(
     with pytest.raises(BackwardsInvocationError, match=f"HTTP {status}") as caught:
         list(stream)
     assert caught.value.status_code == status
-    assert summary in str(caught.value)
-    assert len(str(caught.value)) < 350
+    assert "private-detail" not in "".join(traceback.format_exception(caught.value))
 
 
 def test_http_storage_missing_key_is_still_false(
