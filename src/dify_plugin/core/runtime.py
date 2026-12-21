@@ -261,7 +261,7 @@ class BackwardsInvocation[T: BaseModel | dict | str]:
 
     def _backwards_invoke(
         self,
-        type: InvokeType,  # ruff:ignore[builtin-argument-shadowing]
+        type: InvokeType,  # ruff:ignore[builtin-parameter-shadowing]
         data_type: type[T],
         data: dict,
     ) -> Generator[T, None, None]:
@@ -328,7 +328,7 @@ class BackwardsInvocation[T: BaseModel | dict | str]:
     def _http_backwards_invoke(
         self,
         backwards_request_id: str,
-        type: InvokeType,  # ruff:ignore[builtin-argument-shadowing]
+        type: InvokeType,  # ruff:ignore[builtin-parameter-shadowing]
         data_type: type[T],
         data: dict,
     ) -> Generator[T, None, None]:
@@ -392,7 +392,7 @@ class BackwardsInvocation[T: BaseModel | dict | str]:
     def _full_duplex_backwards_invoke(
         self,
         backwards_request_id: str,
-        type: InvokeType,  # ruff:ignore[builtin-argument-shadowing]
+        type: InvokeType,  # ruff:ignore[builtin-parameter-shadowing]
         data_type: type[T],
         data: dict,
     ) -> Generator[T, None, None]:

@@ -8,15 +8,15 @@ dependencies = [
     'Werkzeug>=3.1.9',
     'gevent>=26.9.0',
     'h11>=0.16.0',
-    'httpx>=0.28.1',
-    'pydantic_settings>=2.16.3',
-    'pydantic>=2.14.3',
-    'pyyaml>=6.0.3',
+    'httpx>=0.29.0',
+    'pydantic_settings>=2.16.4',
+    'pydantic>=2.14.4',
+    'pyyaml>=6.0.5',
     'requests>=2.34.2',
     'socksio>=1.0.0',
     'tiktoken>=0.14.0',
     'yarl>=1.25.1',
-    'packaging>=26.3',
+    'packaging>=26.4',
 ]
 requires-python = '>=3.12'
 readme = 'README.md'
@@ -30,12 +30,12 @@ homepage = 'https://github.com/langgenius/dify-plugin-sdks'
 issues = 'https://github.com/langgenius/dify-plugin-sdks/issues'
 
 [build-system]
-requires = ['uv_build~=0.13.8']
+requires = ['uv_build~=0.14.0']
 build-backend = 'uv_build'
 
 [dependency-groups]
 dev = [
-    "hypothesis>=6.170.15",
+    "hypothesis>=6.177.1",
     'prek',
     'pytest',
     'pytest-cov',
@@ -77,7 +77,7 @@ source = ['src/dify_plugin', '*/site-packages/dify_plugin']
 
 [tool.ruff]
 preview = true
-required-version = '>=0.17.5'
+required-version = '>=0.17.8'
 
 [tool.ruff.lint]
 select = ['ALL']
@@ -86,16 +86,16 @@ ignore = [
     'commented-out-code',  # False positives are common.
     'too-many-branches',
     'too-many-locals',
-    'raise-vanilla-class',
-    'blind-except',
+    'raise-exception-or-base-exception',
+    'catch-exception-or-base-exception',
     'raise-within-try',
-    'too-many-arguments', # Explicit is better than implicit.
-    'too-many-positional-arguments', # Complex is better than complicated.
+    'too-many-parameters', # Explicit is better than implicit.
+    'too-many-positional-parameters', # Complex is better than complicated.
     'complex-structure',
     'FBT',     # Too strict.
     'TC',      # Runtime use of typing constructs is common now.
     'relative-imports',  # Too absolute.
-    'no-self-use', # Violates the usual practice.
+    'unused-self', # Violates the usual practice.
     'missing-trailing-comma',  # Conflicts with `ruff format`.
     'CPY',     # Covered by the standalone LICENSE file.
     'D',       # Too verbose.
