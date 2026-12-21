@@ -74,7 +74,7 @@ class RequestReader(ABC):
             except Exception:
                 logger.exception("Error writing to reader")
 
-    def read(self, filter: Callable[["PluginInStream"], bool]) -> FilterReader:  # ruff:ignore[builtin-argument-shadowing]
+    def read(self, filter: Callable[["PluginInStream"], bool]) -> FilterReader:  # ruff:ignore[builtin-parameter-shadowing]
         def close(reader: FilterReader) -> None:
             self.lock.acquire()
             try:
