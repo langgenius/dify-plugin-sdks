@@ -15,7 +15,11 @@ from dify_plugin.errors.model import (
     CredentialsValidateFailedError,
     InvokeBadRequestError,
 )
-from dify_plugin.interfaces.model.openai_compatible.common import _CommonOaiApiCompat
+from dify_plugin.interfaces.model.openai_compatible.common import (
+    _CommonOaiApiCompat,
+    credentials_validation_error_message,
+    describe_upstream_http_error,
+)
 from dify_plugin.interfaces.model.tts_model import TTSModel
 
 
@@ -88,7 +92,7 @@ class OAICompatText2SpeechModel(_CommonOaiApiCompat, TTSModel):
                 timeout=(10, 300),
             ) as response:
                 if response.status_code != HTTPStatus.OK:
-                    raise InvokeBadRequestError(response.text)
+                    raise InvokeBadRequestError(describe_upstream_http_error(response))
 
                 for chunk in response.iter_content(chunk_size=4096):
                     if chunk:
@@ -121,7 +125,9 @@ class OAICompatText2SpeechModel(_CommonOaiApiCompat, TTSModel):
             ) as stream:
                 next(stream)
         except Exception as ex:
-            raise CredentialsValidateFailedError(str(ex)) from ex
+            raise CredentialsValidateFailedError(
+                credentials_validation_error_message(ex)
+            ) from ex
 
     def get_customizable_model_schema(
         self, model: str, credentials: dict
