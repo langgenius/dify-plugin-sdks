@@ -468,6 +468,34 @@ def test_rerank_uses_response_indices_documents_and_normalized_scores(
     assert model.started_at == 0
 
 
+def test_rerank_limits_extra_results_after_sorting(
+    http_server: HTTPServerFactory,
+) -> None:
+    server = http_server([
+        Response(
+            body=json.dumps({
+                "results": [
+                    {"index": 0, "relevance_score": 1},
+                    {"index": 2, "relevance_score": 2},
+                    {"index": 1, "relevance_score": 3},
+                ]
+            }).encode()
+        )
+    ])
+    result = OAICompatRerankModel([]).invoke(
+        "model",
+        {"endpoint_url": server.url},
+        "query",
+        ["low", "high", "middle"],
+        top_n=2,
+    )
+    assert json.loads(server.requests[0].body)["top_n"] == 2
+    assert [(doc.text, doc.score) for doc in result.docs] == [
+        ("high", 1),
+        ("middle", 0.5),
+    ]
+
+
 def test_rerank_keeps_empty_response_error(http_server: HTTPServerFactory) -> None:
     server = http_server([Response(body=b'{"results":[]}')])
     with pytest.raises(InvokeError, match="min\\(\\)"):

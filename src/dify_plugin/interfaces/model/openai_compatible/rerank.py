@@ -115,6 +115,9 @@ class OAICompatRerankModel(RerankModel):
                 rerank_documents.append(rerank_document)
 
         rerank_documents.sort(key=lambda doc: doc.score, reverse=True)
+        # Some compatible endpoints return a score for every input despite top_n.
+        if top_n is not None and top_n > 0:
+            rerank_documents = rerank_documents[:top_n]
         return RerankResult(model=model, docs=rerank_documents)
 
     def validate_credentials(self, model: str, credentials: dict) -> None:
