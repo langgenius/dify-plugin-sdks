@@ -562,8 +562,6 @@ def test_rerank_errors_reach_the_public_interface(
 @pytest.mark.parametrize(
     ("results_json", "expected_indices", "non_finite"),
     [
-        ('[{"index":-1,"relevance_score":0.9}]', [-1], [False]),
-        ('[{"index":true,"relevance_score":0.9}]', [1], [False]),
         ('[{"index":0,"relevance_score":true}]', [0], [False]),
         ('[{"index":0,"relevance_score":1e400}]', [0], [True]),
         ('[{"index":0,"relevance_score":-1e400}]', [0], [True]),
@@ -574,8 +572,6 @@ def test_rerank_errors_reach_the_public_interface(
         ),
     ],
     ids=[
-        "negative-index",
-        "boolean-index",
         "boolean-score",
         "positive-overflow",
         "negative-overflow",
@@ -601,6 +597,25 @@ def test_rerank_keeps_existing_response_acceptance(
     ]
     assert [math.isnan(doc.score) for doc in result.docs] == non_finite
     assert all(doc.score == 0 for doc in result.docs if not math.isnan(doc.score))
+    assert len(server.requests) == 1
+    assert model.started_at == 0
+
+
+@pytest.mark.parametrize(
+    "index",
+    [-1, -2, 2, True, False, 1.5, "0", None],
+)
+def test_rerank_rejects_invalid_document_indices(
+    http_server: HTTPServerFactory, index: object
+) -> None:
+    body = json.dumps({"results": [{"index": index, "relevance_score": 0.9}]}).encode()
+    server = http_server([Response(body=body)])
+    model = OAICompatRerankModel([])
+
+    with pytest.raises(InvokeError, match="Invalid document index"):
+        model.invoke(
+            "model", {"endpoint_url": server.url}, "query", ["first", "second"]
+        )
     assert len(server.requests) == 1
     assert model.started_at == 0
 
