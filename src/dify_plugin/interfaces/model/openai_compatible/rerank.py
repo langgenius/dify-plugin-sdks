@@ -50,6 +50,7 @@ class OAICompatRerankModel(RerankModel):
         Raises:
             CredentialsValidateFailedError: If credentials validation fails.
             InvokeServerUnavailableError: If model invocation fails.
+            ValueError: If the response contains an invalid document index.
         """
         del user
         if len(docs) == 0:
@@ -97,6 +98,13 @@ class OAICompatRerankModel(RerankModel):
 
         for result in results["results"]:
             index = result["index"]
+            if (
+                isinstance(index, bool)
+                or not isinstance(index, int)
+                or not 0 <= index < len(docs)
+            ):
+                msg = f"Invalid document index in rerank response: {index!r}"
+                raise ValueError(msg)
             text = docs[index]
             document = result.get("document", {})
             if document:
